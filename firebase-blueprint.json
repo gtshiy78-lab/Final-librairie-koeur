@@ -1,0 +1,122 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil privé du client Librairie Kœur (PII isolée par propriétaire).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "firstName": { "type": "string", "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "creditBalanceFc": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "creditBalanceFc", "createdAt", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Commande numérique créée après validation du numéro Mobile Money RDC.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phoneNumber": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^0[0-9]{9}$" },
+        "operator": { "type": "string", "enum": ["airtel", "vodacom", "orange", "africell"] },
+        "bookIds": { "type": "array", "description": "Identifiants des livres commandés (max 20)." },
+        "quantity": { "type": "integer" },
+        "totalAmountFc": { "type": "integer" },
+        "beneficiaryName": { "type": "string", "maxLength": 80 },
+        "beneficiaryNumber": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^0[0-9]{9}$" },
+        "status": { "type": "string", "enum": ["pending_payment", "paid", "expired", "cancelled"] },
+        "gatewayStatus": { "type": "string", "enum": ["not_configured", "sent", "failed"] },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderId",
+        "userId",
+        "phoneNumber",
+        "operator",
+        "bookIds",
+        "quantity",
+        "totalAmountFc",
+        "beneficiaryName",
+        "beneficiaryNumber",
+        "status",
+        "gatewayStatus",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Entitlement": {
+      "title": "Entitlement",
+      "description": "Autorisation vérifiée donnant accès au PDF acheté. Écriture strictement interdite au client.",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "unlockedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bookId", "userId", "orderId", "status", "unlockedAt"]
+    },
+    "SurplusRequest": {
+      "title": "SurplusRequest",
+      "description": "Demande du client concernant un surplus de paiement (crédit ou remboursement).",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "choice": { "type": "string", "enum": ["use_credit", "request_refund"] },
+        "amountFc": { "type": "integer" },
+        "phoneNumber": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^0[0-9]{9}$" },
+        "status": { "type": "string", "enum": ["pending_review", "processed", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "userId", "orderId", "choice", "amountFc", "phoneNumber", "status", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Notification personnelle du client.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 500 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["notificationId", "userId", "title", "message", "isRead", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Profil privé du client, accessible uniquement par le propriétaire."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "Order" },
+      "description": "Commandes créées par le client. Le client ne peut pas passer une commande au statut 'paid'."
+    },
+    "/users/{userId}/entitlements/{bookId}": {
+      "schema": { "$ref": "Entitlement" },
+      "description": "Autorisations d'accès PDF (lecture seule côté client, vérification serveur obligatoire)."
+    },
+    "/users/{userId}/surplusRequests/{requestId}": {
+      "schema": { "$ref": "SurplusRequest" },
+      "description": "Demandes de gestion d'un surplus de paiement (crédit ou remboursement)."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "Notification" },
+      "description": "Notifications personnelles du client."
+    }
+  }
+}

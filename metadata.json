@@ -1,0 +1,6 @@
+{
+  "name": "Librairie Kœur",
+  "description": "Votre librairie numérique en RDC — Lire • Apprendre • Réussir. Consultez, sélectionnez et achetez des livres numériques au format PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

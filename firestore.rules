@@ -1,0 +1,213 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all access
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    function isValidRdcPhone(phone) {
+      return phone is string && phone.size() == 10 && phone.matches('^0[0-9]{9}$');
+    }
+
+    // Entity validation blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'creditBalanceFc', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'firstName', 'email', 'photoURL', 'creditBalanceFc', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('firstName' in data) || (data.firstName is string && data.firstName.size() <= 80))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.creditBalanceFc is int && data.creditBalanceFc >= 0 && data.creditBalanceFc <= 100000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'orderId', 'userId', 'phoneNumber', 'operator', 'bookIds',
+          'quantity', 'totalAmountFc', 'beneficiaryName', 'beneficiaryNumber',
+          'status', 'gatewayStatus', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'userId', 'phoneNumber', 'operator', 'bookIds',
+          'quantity', 'totalAmountFc', 'beneficiaryName', 'beneficiaryNumber',
+          'status', 'gatewayStatus', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.orderId)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidRdcPhone(data.phoneNumber)
+        && data.operator in ['airtel', 'vodacom', 'orange', 'africell']
+        && data.bookIds is list && data.bookIds.size() >= 1 && data.bookIds.size() <= 20
+        && data.bookIds[0] is string && data.bookIds[0].size() >= 1 && data.bookIds[0].size() <= 64
+        && data.quantity is int && data.quantity == data.bookIds.size()
+        && data.totalAmountFc is int && data.totalAmountFc >= 100 && data.totalAmountFc <= 10000000
+        && data.beneficiaryName is string && data.beneficiaryName.size() >= 1 && data.beneficiaryName.size() <= 80
+        && isValidRdcPhone(data.beneficiaryNumber)
+        && data.status in ['pending_payment', 'paid', 'expired', 'cancelled']
+        && data.gatewayStatus in ['not_configured', 'sent', 'failed']
+        && data.expiresAtMs is int && data.expiresAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSurplusRequest(data) {
+      return data.keys().hasAll([
+          'requestId', 'userId', 'orderId', 'choice', 'amountFc', 'phoneNumber', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'requestId', 'userId', 'orderId', 'choice', 'amountFc', 'phoneNumber', 'status', 'createdAt'
+        ])
+        && isValidId(data.requestId)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && isValidId(data.orderId)
+        && data.choice in ['use_credit', 'request_refund']
+        && data.amountFc is int && data.amountFc > 0 && data.amountFc <= 10000000
+        && isValidRdcPhone(data.phoneNumber)
+        && data.status in ['pending_review', 'processed', 'rejected']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['notificationId', 'userId', 'title', 'message', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['notificationId', 'userId', 'title', 'message', 'isRead', 'createdAt'])
+        && isValidId(data.notificationId)
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() <= 120
+        && data.message is string && data.message.size() <= 500
+        && data.isRead is bool
+        && data.createdAt is timestamp;
+    }
+
+    // User Profiles (strict owner-only PII isolation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isVerified()
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().creditBalanceFc == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isVerified()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().creditBalanceFc == existing().creditBalanceFc
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'firstName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      // Orders subcollection
+      match /orders/{orderId} {
+        allow get: if isValidId(userId) && isValidId(orderId) && isOwner(userId);
+        allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(orderId)
+          && isOwner(userId)
+          && isVerified()
+          && isValidOrder(incoming())
+          && incoming().userId == userId
+          && incoming().orderId == orderId
+          && incoming().status == 'pending_payment'
+          && incoming().beneficiaryNumber == '0962159170'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        // Client can only expire or cancel an active pending_payment order; NEVER mark it as 'paid'
+        allow update: if isValidId(userId)
+          && isValidId(orderId)
+          && isOwner(userId)
+          && isVerified()
+          && isValidOrder(incoming())
+          && existing().status == 'pending_payment'
+          && incoming().status in ['expired', 'cancelled']
+          && incoming().userId == existing().userId
+          && incoming().orderId == existing().orderId
+          && incoming().phoneNumber == existing().phoneNumber
+          && incoming().operator == existing().operator
+          && incoming().bookIds == existing().bookIds
+          && incoming().quantity == existing().quantity
+          && incoming().totalAmountFc == existing().totalAmountFc
+          && incoming().beneficiaryName == existing().beneficiaryName
+          && incoming().beneficiaryNumber == existing().beneficiaryNumber
+          && incoming().expiresAtMs == existing().expiresAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // Entitlements (verified book PDF unlocks): READ-ONLY for client!
+      match /entitlements/{bookId} {
+        allow get: if isValidId(userId) && isValidId(bookId) && isOwner(userId);
+        allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create, update, delete: if false;
+      }
+
+      // Surplus payment requests
+      match /surplusRequests/{requestId} {
+        allow get: if isValidId(userId) && isValidId(requestId) && isOwner(userId);
+        allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(requestId)
+          && isOwner(userId)
+          && isVerified()
+          && isValidSurplusRequest(incoming())
+          && incoming().userId == userId
+          && incoming().requestId == requestId
+          && incoming().status == 'pending_review'
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/orders/$(incoming().orderId));
+        allow update, delete: if false;
+      }
+
+      // Notifications
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && isOwner(userId);
+        allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+        allow create: if false;
+        allow update: if isValidId(userId)
+          && isValidId(notificationId)
+          && isOwner(userId)
+          && isVerified()
+          && isValidNotification(incoming())
+          && incoming().userId == existing().userId
+          && incoming().notificationId == existing().notificationId
+          && incoming().title == existing().title
+          && incoming().message == existing().message
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+        allow delete: if false;
+      }
+    }
+  }
+}
