@@ -1,4 +1,4 @@
-import type { MobileMoneyOperatorId, OperatorInfo } from '../types/app';
+import type { MobileMoneyOperatorId, OperatorDetectionResult, OperatorInfo } from '../types/app';
 import { BENEFICIARY_NAME, BENEFICIARY_NETWORK, BENEFICIARY_NUMBER } from './catalog';
 
 export const RDC_OPERATORS: OperatorInfo[] = [
@@ -10,6 +10,7 @@ export const RDC_OPERATORS: OperatorInfo[] = [
     logoAlt: 'Logo officiel Airtel',
     brandColor: '#ED1D24',
     prefixes: ['096', '097', '098', '099'],
+    prefixNote: 'Préfixe indicatif Airtel RDC (modifiable en cas de portabilité du numéro).',
     instructionsConfigured: false,
     crossNetworkNote: `Transfert intra-réseau : votre numéro Airtel Money envoie directement vers le compte bénéficiaire ${BENEFICIARY_NETWORK}.`,
     stepsTemplate: [
@@ -29,6 +30,7 @@ export const RDC_OPERATORS: OperatorInfo[] = [
     logoAlt: 'Logo officiel M-Pesa',
     brandColor: '#39B54A',
     prefixes: ['081', '082', '083'],
+    prefixNote: 'Préfixe indicatif Vodacom RDC (modifiable en cas de portabilité du numéro).',
     instructionsConfigured: false,
     crossNetworkNote: `Transfert inter-réseaux : depuis Vodacom M-Pesa, sélectionnez l’option de transfert vers un autre réseau (${BENEFICIARY_NETWORK}).`,
     stepsTemplate: [
@@ -49,6 +51,7 @@ export const RDC_OPERATORS: OperatorInfo[] = [
     logoAlt: 'Logo officiel Orange Money',
     brandColor: '#FF7900',
     prefixes: ['080', '084', '085', '089'],
+    prefixNote: 'Préfixe indicatif Orange RDC (le bloc 091 peut être partagé avec Africell).',
     instructionsConfigured: false,
     crossNetworkNote: `Transfert inter-réseaux : depuis Orange Money, sélectionnez l’option de transfert vers un autre réseau (${BENEFICIARY_NETWORK}).`,
     stepsTemplate: [
@@ -68,8 +71,8 @@ export const RDC_OPERATORS: OperatorInfo[] = [
     logoUrl: '/assets/operators/africell.png',
     logoAlt: 'Logo officiel Africell',
     brandColor: '#8B1E6B',
-    prefixes: ['090', '091'],
-    prefixNote: 'Selon les blocs ARPTC, le préfixe 091 peut aussi être rattaché à Orange.',
+    prefixes: ['090'],
+    prefixNote: 'Préfixe indicatif Africell RDC (le bloc 091 est partagé avec Orange et requiert une confirmation manuelle).',
     instructionsConfigured: false,
     crossNetworkNote: `Transfert inter-réseaux : depuis Africell Money (Afrimoney), sélectionnez l’option de transfert vers un autre réseau (${BENEFICIARY_NETWORK}).`,
     stepsTemplate: [
@@ -84,10 +87,85 @@ export const RDC_OPERATORS: OperatorInfo[] = [
   },
 ];
 
-export function detectOperatorByPhone(phone: string): OperatorInfo | null {
-  if (!/^0[0-9]{9}$/.test(phone)) return null;
+const ALL_IDS: MobileMoneyOperatorId[] = ['airtel', 'vodacom', 'orange', 'africell'];
+
+/**
+ * Mirrors server ARPTC detection:
+ * - Prefix 091 is shared/ambiguous between Africell and Orange -> requires user confirmation.
+ * - Unlisted valid 0XXXXXXXXX prefixes are flagged 'unknown' -> requires user confirmation.
+ * - Even high-confidence prefixes are indicative only because of Mobile Number Portability (MNP).
+ */
+export function analyzeRdcPrefix(phone: string): OperatorDetectionResult {
+  if (!/^0[0-9]{2}/.test(phone)) {
+    return {
+      detectedOperator: null,
+      confidence: 'unknown',
+      alternatives: [...ALL_IDS],
+      requiresConfirmation: true,
+      note: 'Saisissez un numéro valide commençant par 0.',
+    };
+  }
+
   const prefix = phone.slice(0, 3);
-  return RDC_OPERATORS.find((op) => op.prefixes.includes(prefix)) || null;
+  if (['096', '097', '098', '099'].includes(prefix)) {
+    return {
+      detectedOperator: 'airtel',
+      confidence: 'high',
+      alternatives: ['airtel'],
+      requiresConfirmation: false,
+      note: 'Préfixe indicatif Airtel RDC (modifiable en cas de portabilité du numéro).',
+    };
+  }
+  if (['081', '082', '083'].includes(prefix)) {
+    return {
+      detectedOperator: 'vodacom',
+      confidence: 'high',
+      alternatives: ['vodacom'],
+      requiresConfirmation: false,
+      note: 'Préfixe indicatif Vodacom RDC (modifiable en cas de portabilité du numéro).',
+    };
+  }
+  if (['080', '084', '085', '089'].includes(prefix)) {
+    return {
+      detectedOperator: 'orange',
+      confidence: 'high',
+      alternatives: ['orange'],
+      requiresConfirmation: false,
+      note: 'Préfixe indicatif Orange RDC (modifiable en cas de portabilité du numéro).',
+    };
+  }
+  if (prefix === '090') {
+    return {
+      detectedOperator: 'africell',
+      confidence: 'high',
+      alternatives: ['africell'],
+      requiresConfirmation: false,
+      note: 'Préfixe indicatif Africell RDC (modifiable en cas de portabilité du numéro).',
+    };
+  }
+  if (prefix === '091') {
+    return {
+      detectedOperator: null,
+      confidence: 'ambiguous',
+      alternatives: ['africell', 'orange'],
+      requiresConfirmation: true,
+      note: 'Le préfixe 091 est partagé (Africell / Orange). Veuillez confirmer manuellement votre opérateur.',
+    };
+  }
+
+  return {
+    detectedOperator: null,
+    confidence: 'unknown',
+    alternatives: [...ALL_IDS],
+    requiresConfirmation: true,
+    note: `Le préfixe ${prefix} ne permet pas d’identifier l’opérateur avec certitude. Sélectionnez-le manuellement.`,
+  };
+}
+
+export function detectOperatorByPhone(phone: string): OperatorInfo | null {
+  const analysis = analyzeRdcPrefix(phone);
+  if (!analysis.detectedOperator || analysis.requiresConfirmation) return null;
+  return RDC_OPERATORS.find((op) => op.id === analysis.detectedOperator) || null;
 }
 
 export function getOperatorById(id: MobileMoneyOperatorId): OperatorInfo {

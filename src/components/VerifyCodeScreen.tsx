@@ -6,6 +6,7 @@ import type { ActiveCartLock, GatewayInfo } from '../types/app';
 interface VerifyCodeScreenProps {
   activeLock: ActiveCartLock | null;
   gatewayInfo: GatewayInfo | null;
+  onUnlocked: () => Promise<void>;
   onGoToCart: () => void;
   onGoToBooks: () => void;
 }
@@ -13,6 +14,7 @@ interface VerifyCodeScreenProps {
 export function VerifyCodeScreen({
   activeLock,
   gatewayInfo,
+  onUnlocked,
   onGoToCart,
   onGoToBooks,
 }: VerifyCodeScreenProps) {
@@ -75,6 +77,8 @@ export function VerifyCodeScreen({
     try {
       const result = await verifyOrderCode(activeLock.orderId, code);
       setSuccessMsg(result.message);
+      setDigits(['', '', '', '', '', '']);
+      await onUnlocked();
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -152,7 +156,7 @@ export function VerifyCodeScreen({
 
           <button
             type="submit"
-            disabled={submitting || code.length !== 6}
+            disabled={submitting || code.length !== 6 || Boolean(successMsg)}
             className="w-full min-h-[52px] px-6 py-3.5 rounded-2xl bg-[#6025E1] hover:bg-[#501bc4] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold text-base transition-colors cursor-pointer"
           >
             {submitting ? 'Vérification…' : 'Valider le code'}
@@ -162,7 +166,7 @@ export function VerifyCodeScreen({
         <div className="rounded-2xl bg-[#EEF2FF] p-4 text-left text-xs text-[#0B143D] flex items-start gap-2.5">
           <Lock className="w-4 h-4 text-[#1D4ED8] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            Ce code est strictement lié à cette commande, utilisable une seule fois, généré uniquement après confirmation réelle du paiement, et n’expire pas.
+            Ce code est strictement lié à cette commande, utilisable une seule fois, protégé par limitation de tentatives (5 essais max avant blocage temporaire de 15 minutes), et généré uniquement après confirmation réelle du paiement.
           </p>
         </div>
 

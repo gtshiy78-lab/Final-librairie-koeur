@@ -1,5 +1,5 @@
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountScreen } from './components/AccountScreen';
 import { BookDetailsModal } from './components/BookDetailsModal';
 import { CartScreen } from './components/CartScreen';
@@ -11,15 +11,20 @@ import { MobileBottomNav, TopHeader } from './components/NavigationChrome';
 import { PaymentScreen } from './components/PaymentScreen';
 import { VerifyCodeScreen } from './components/VerifyCodeScreen';
 import { WelcomeScreen } from './components/WelcomeScreen';
-import { INITIAL_BOOKS, PAYMENT_WINDOW_MINUTES } from './data/catalog';
-import { fetchCatalog, fetchGatewayStatus, notifyOrderCreated } from './lib/api';
+import { INITIAL_BOOKS } from './data/catalog';
+import {
+  cancelOrderServer,
+  chooseSurplusOption,
+  createOrderServer,
+  fetchCatalog,
+  fetchGatewayStatus,
+  fetchMyOverview,
+  retryOrderNotification,
+} from './lib/api';
 import { auth, googleProvider, testConnection } from './lib/firebase';
 import {
   createOrderInFirestore,
   ensureUserProfile,
-  fetchUserEntitlements,
-  fetchUserNotifications,
-  fetchUserOrders,
   markOrderStatus,
 } from './lib/firestoreService';
 import {
@@ -36,18 +41,22 @@ import type {
   ActiveCartLock,
   AppScreen,
   Book,
+  CreditLedgerEntry,
   EntitlementRecord,
   GatewayInfo,
   MobileMoneyOperatorId,
   NotificationRecord,
   OrderRecord,
+  RefundRequestRecord,
+  SurplusRecord,
   UserProfile,
 } from './types/app';
 
-function generateOrderId(): string {
-  const stamp = Date.now().toString(36).toUpperCase().slice(-5);
-  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
-  return `LK-${stamp}${rand}`;
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `idem_${crypto.randomUUID().replace(/-/g, '')}`;
+  }
+  return `idem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function LibrairieKoeurApp() {
@@ -68,7 +77,10 @@ function LibrairieKoeurApp() {
   );
   const [detailsBook, setDetailsBook] = useState<Book | null>(null);
 
-  // Auth & Firestore state
+  // Per-attempt idempotency key so retries never create duplicate orders
+  const pendingAttemptRef = useRef<{ signature: string; key: string } | null>(null);
+
+  // Auth & authoritative server state
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
@@ -77,7 +89,11 @@ function LibrairieKoeurApp() {
 
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [entitlements, setEntitlements] = useState<EntitlementRecord[]>([]);
+  const [surplusRecords, setSurplusRecords] = useState<SurplusRecord[]>([]);
+  const [refundRequests, setRefundRequests] = useState<RefundRequestRecord[]>([]);
+  const [creditLedger, setCreditLedger] = useState<CreditLedgerEntry[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [creditBalanceFc, setCreditBalanceFc] = useState(0);
   const [gatewayInfo, setGatewayInfo] = useState<GatewayInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -85,7 +101,79 @@ function LibrairieKoeurApp() {
     setToast(message);
     window.setTimeout(() => {
       setToast((curr) => (curr === message ? null : curr));
-    }, 3500);
+    }, 3800);
+  }, []);
+
+  const hydrateFromServer = useCallback(async () => {
+    const overview = await fetchMyOverview();
+    setOrders(overview.orders);
+    setEntitlements(overview.entitlements);
+    setSurplusRecords(overview.surplusRecords);
+    setRefundRequests(overview.refundRequests);
+    setCreditLedger(overview.creditLedger);
+    setNotifications(overview.notifications);
+    setCreditBalanceFc(overview.creditBalanceFc);
+    setUserProfile((prev) =>
+      prev ? { ...prev, creditBalanceFc: overview.creditBalanceFc } : prev
+    );
+
+    // Reconcile any cached UI lock with authoritative server order status
+    setActiveLock((prev) => {
+      if (!prev) {
+        const pending = overview.orders.find(
+          (o) => o.status === 'pending_payment' && o.expiresAtMs > Date.now()
+        );
+        if (!pending) return null;
+        return {
+          orderId: pending.orderId,
+          phoneNumber: pending.phoneNumber,
+          operator: pending.operator,
+          bookIds: pending.bookIds,
+          subtotalFc: pending.subtotalFc,
+          creditAppliedFc: pending.creditAppliedFc,
+          amountDueFc: pending.amountDueFc,
+          totalAmountFc: pending.totalAmountFc,
+          expiresAtMs: pending.expiresAtMs,
+          gatewayStatus: pending.gatewayStatus,
+          gatewayLastError: pending.gatewayLastError,
+          smsDeliveryStatus: pending.smsDeliveryStatus,
+          hasOtpGenerated: pending.hasOtpGenerated,
+          status: pending.status,
+          createdAtIso: pending.createdAtIso || new Date().toISOString(),
+          expired: false,
+        };
+      }
+
+      const match = overview.orders.find((o) => o.orderId === prev.orderId);
+      if (!match) return prev;
+      if (match.status === 'cancelled') return null;
+      if (match.status === 'paid' && match.otpUsed) return null;
+      if (match.status === 'expired' || (match.status === 'pending_payment' && Date.now() >= match.expiresAtMs)) {
+        saveSelectionBackup(match.bookIds);
+        setSavedSelectionIds(match.bookIds);
+        return {
+          ...prev,
+          status: 'expired',
+          expired: true,
+          gatewayStatus: match.gatewayStatus,
+          gatewayLastError: match.gatewayLastError,
+        };
+      }
+      return {
+        ...prev,
+        status: match.status,
+        gatewayStatus: match.gatewayStatus,
+        gatewayLastError: match.gatewayLastError,
+        smsDeliveryStatus: match.smsDeliveryStatus,
+        hasOtpGenerated: match.hasOtpGenerated,
+        subtotalFc: match.subtotalFc,
+        creditAppliedFc: match.creditAppliedFc,
+        amountDueFc: match.amountDueFc,
+        totalAmountFc: match.totalAmountFc,
+        expiresAtMs: match.expiresAtMs,
+        expired: false,
+      };
+    });
   }, []);
 
   // Boot: test Firestore connection, load canonical catalog & gateway status
@@ -105,7 +193,7 @@ function LibrairieKoeurApp() {
       });
   }, []);
 
-  // Persist non-sensitive cart selections
+  // Persist non-sensitive UI preferences & cart selections
   useEffect(() => {
     saveCartIds(selectedBookIds);
   }, [selectedBookIds]);
@@ -118,7 +206,7 @@ function LibrairieKoeurApp() {
     savePreferredOperator(selectedOperator);
   }, [selectedOperator]);
 
-  // Real Firebase Auth session persistence
+  // Real Firebase Auth session persistence + authoritative server hydration
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
@@ -128,30 +216,25 @@ function LibrairieKoeurApp() {
         setUserProfile(null);
         setOrders([]);
         setEntitlements([]);
+        setSurplusRecords([]);
+        setRefundRequests([]);
+        setCreditLedger([]);
         setNotifications([]);
+        setCreditBalanceFc(0);
         return;
       }
 
       try {
-        const [profile, userOrders, userEntitlements, userNotifications] = await Promise.all([
-          ensureUserProfile(user),
-          fetchUserOrders(user.uid),
-          fetchUserEntitlements(user.uid),
-          fetchUserNotifications(user.uid),
-        ]);
+        const profile = await ensureUserProfile(user);
         setUserProfile(profile);
-        setOrders(userOrders);
-        setEntitlements(userEntitlements);
-        setNotifications(userNotifications);
-
-        // If user lands on welcome screen while already signed in, enter catalog cleanly
+        await hydrateFromServer();
         setScreen((curr) => (curr === 'welcome' ? 'catalog' : curr));
       } catch (err) {
         console.error('Failed to hydrate user data:', err);
       }
     });
     return unsubscribe;
-  }, []);
+  }, [hydrateFromServer]);
 
   const selectedBooks = useMemo(
     () => books.filter((b) => selectedBookIds.includes(b.id)),
@@ -163,7 +246,9 @@ function LibrairieKoeurApp() {
     [entitlements]
   );
 
-  const isCartLocked = Boolean(activeLock && !activeLock.expired);
+  const isCartLocked = Boolean(
+    activeLock && !activeLock.expired && activeLock.status !== 'paid'
+  );
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
@@ -189,6 +274,7 @@ function LibrairieKoeurApp() {
   const handleSignOut = async () => {
     try {
       await signOut(auth);
+      pendingAttemptRef.current = null;
       setScreen('welcome');
       showToast('Vous êtes déconnecté.');
     } catch {
@@ -201,6 +287,7 @@ function LibrairieKoeurApp() {
       showToast('Votre panier est verrouillé pendant la session de paiement en cours.');
       return;
     }
+    pendingAttemptRef.current = null;
     setSelectedBookIds((prev) => {
       if (prev.includes(bookId)) {
         showToast('Livre retiré de votre sélection.');
@@ -213,101 +300,148 @@ function LibrairieKoeurApp() {
 
   const handleRemoveBook = (bookId: string) => {
     if (isCartLocked) return;
+    pendingAttemptRef.current = null;
     setSelectedBookIds((prev) => prev.filter((id) => id !== bookId));
   };
 
   const handleClearCart = () => {
     if (isCartLocked) return;
+    pendingAttemptRef.current = null;
     setSelectedBookIds([]);
   };
 
-  const handleValidatePhone = async (phone: string, operator: MobileMoneyOperatorId) => {
+  const handleValidatePhone = async (
+    phone: string,
+    operator: MobileMoneyOperatorId,
+    operatorConfirmedByUser: boolean,
+    applyCreditFc: number
+  ) => {
     if (!firebaseUser) {
       throw new Error('Veuillez vous connecter avec Google pour créer votre commande.');
     }
-
-    const orderId = generateOrderId();
-    const nowMs = Date.now();
-    const expiresAtMs = nowMs + PAYMENT_WINDOW_MINUTES * 60 * 1000;
-    const createdAtIso = new Date(nowMs).toISOString();
-    const expiresAtIso = new Date(expiresAtMs).toISOString();
 
     const bookIds = selectedBooks.map((b) => b.id);
     if (bookIds.length === 0) {
       throw new Error('Aucun livre sélectionné.');
     }
 
-    // 1. Validate server-side & prepare MacroDroid HTTP notification
-    const gatewayResult = await notifyOrderCreated({
-      orderId,
-      phoneNumber: phone,
-      bookIds,
-      createdAtIso,
-      expiresAtIso,
-    });
+    // Reuse the same idempotencyKey if the user retries the exact same checkout submission
+    const signature = `${firebaseUser.uid}|${phone}|${operator}|${applyCreditFc}|${[...bookIds].sort().join(',')}`;
+    if (!pendingAttemptRef.current || pendingAttemptRef.current.signature !== signature) {
+      pendingAttemptRef.current = { signature, key: makeIdempotencyKey() };
+    }
+    const idempotencyKey = pendingAttemptRef.current.key;
 
-    const authoritativeTotal =
-      gatewayResult.totalAmountFc > 0
-        ? gatewayResult.totalAmountFc
-        : selectedBooks.reduce((s, b) => s + b.priceFc, 0);
-
-    // 2. Persist locked pending order in Firestore
-    await createOrderInFirestore({
-      userId: firebaseUser.uid,
-      orderId,
+    // 1. PERSIST-FIRST on authoritative server (validates phone, operator, canonical prices, credits, idempotency)
+    //    Server then dispatches MacroDroid HTTP notification strictly AFTER persistence succeeds.
+    const result = await createOrderServer({
       phoneNumber: phone,
       operator,
+      operatorConfirmedByUser,
       bookIds,
-      totalAmountFc: authoritativeTotal,
-      gatewayStatus: gatewayResult.gatewayStatus,
-      expiresAtMs,
+      idempotencyKey,
+      applyCreditFc: applyCreditFc > 0 ? applyCreditFc : undefined,
     });
 
-    // Save selection backup so it can always be revalidated after expiration
-    saveSelectionBackup(bookIds);
-    setSavedSelectionIds(bookIds);
-    setSelectedOperator(operator);
+    pendingAttemptRef.current = null;
+    const serverOrder = result.order;
+
+    // 2. Best-effort non-authoritative mirror to Firestore (never blocks order truth)
+    if (serverOrder.status === 'pending_payment' && !result.idempotentReplay) {
+      void createOrderInFirestore({
+        userId: firebaseUser.uid,
+        orderId: serverOrder.orderId,
+        phoneNumber: serverOrder.phoneNumber,
+        operator: serverOrder.operator,
+        bookIds: serverOrder.bookIds,
+        totalAmountFc: serverOrder.totalAmountFc,
+        gatewayStatus: serverOrder.gatewayStatus,
+        expiresAtMs: serverOrder.expiresAtMs,
+      }).catch(() => {
+        // Non-blocking mirror failure
+      });
+    }
+
+    saveSelectionBackup(serverOrder.bookIds);
+    setSavedSelectionIds(serverOrder.bookIds);
+    setSelectedOperator(serverOrder.operator);
+
+    if (serverOrder.status === 'paid' && serverOrder.otpUsed) {
+      // Paid 100% with verified client credit
+      setActiveLock(null);
+      setSelectedBookIds([]);
+      await hydrateFromServer();
+      setScreen('books');
+      showToast(result.message || 'Commande réglée avec votre crédit client.');
+      return;
+    }
 
     const newLock: ActiveCartLock = {
-      orderId,
-      phoneNumber: phone,
-      operator,
-      bookIds,
-      totalAmountFc: authoritativeTotal,
-      expiresAtMs,
-      gatewayStatus: gatewayResult.gatewayStatus,
-      createdAtIso,
+      orderId: serverOrder.orderId,
+      phoneNumber: serverOrder.phoneNumber,
+      operator: serverOrder.operator,
+      bookIds: serverOrder.bookIds,
+      subtotalFc: serverOrder.subtotalFc,
+      creditAppliedFc: serverOrder.creditAppliedFc,
+      amountDueFc: serverOrder.amountDueFc,
+      totalAmountFc: serverOrder.totalAmountFc,
+      expiresAtMs: serverOrder.expiresAtMs,
+      gatewayStatus: serverOrder.gatewayStatus,
+      gatewayLastError: serverOrder.gatewayLastError,
+      smsDeliveryStatus: serverOrder.smsDeliveryStatus,
+      hasOtpGenerated: serverOrder.hasOtpGenerated,
+      status: serverOrder.status,
+      createdAtIso: serverOrder.createdAtIso || new Date().toISOString(),
       expired: false,
     };
     setActiveLock(newLock);
+    await hydrateFromServer();
+    showToast(result.message || `Commande ${serverOrder.orderId} enregistrée.`);
+  };
 
-    const updatedOrders = await fetchUserOrders(firebaseUser.uid);
-    setOrders(updatedOrders);
+  const handleRetryNotification = async (orderId: string) => {
+    const res = await retryOrderNotification(orderId);
+    await hydrateFromServer();
+    if (res.gatewayStatus === 'sent') {
+      showToast('Notification MacroDroid relancée avec succès.');
+    } else if (res.gatewayStatus === 'not_configured') {
+      showToast('Passerelle MacroDroid non encore configurée sur le serveur.');
+    } else {
+      showToast(`Échec de relance : ${res.error || 'passerelle indisponible'}`);
+    }
+  };
 
-    showToast(
-      gatewayResult.gatewayStatus === 'sent'
-        ? `Commande ${orderId} créée et transmise.`
-        : `Commande ${orderId} enregistrée (passerelle MacroDroid non connectée).`
-    );
+  const handleCancelOrder = async (orderId: string) => {
+    await cancelOrderServer(orderId);
+    pendingAttemptRef.current = null;
+    if (firebaseUser) {
+      void markOrderStatus(firebaseUser.uid, orderId, 'cancelled').catch(() => {
+        // Non-blocking mirror failure
+      });
+    }
+    setActiveLock(null);
+    await hydrateFromServer();
+    showToast('Commande annulée. Tout crédit réservé a été restauré.');
   };
 
   const handleExpireSession = useCallback(() => {
+    pendingAttemptRef.current = null;
     setActiveLock((prev) => {
       if (!prev || prev.expired) return prev;
       saveSelectionBackup(prev.bookIds);
       setSavedSelectionIds(prev.bookIds);
       setSelectedBookIds([]);
       if (firebaseUser) {
-        void markOrderStatus(firebaseUser.uid, prev.orderId, 'expired')
-          .then(() => fetchUserOrders(firebaseUser.uid))
-          .then(setOrders)
-          .catch(() => {
-            // Keep UI expired state even if network dropped
-          });
+        void markOrderStatus(firebaseUser.uid, prev.orderId, 'expired').catch(() => {
+          // Non-blocking mirror failure
+        });
+        void hydrateFromServer().catch(() => {
+          // Keep UI expired state even if network dropped
+        });
       }
-      return { ...prev, expired: true };
+      return { ...prev, status: 'expired', expired: true };
     });
-  }, [firebaseUser]);
+  }, [firebaseUser, hydrateFromServer]);
 
   const handleRevalidateCart = () => {
     const restoreIds =
@@ -316,10 +450,28 @@ function LibrairieKoeurApp() {
         : savedSelectionIds.length
           ? savedSelectionIds
           : [];
+    pendingAttemptRef.current = null;
     setSelectedBookIds(restoreIds);
     setActiveLock(null);
     setScreen('cart');
     showToast('Votre sélection a été restaurée. Vous pouvez créer une nouvelle commande.');
+  };
+
+  const handleOtpUnlocked = useCallback(async () => {
+    setActiveLock(null);
+    setSelectedBookIds([]);
+    await hydrateFromServer();
+    showToast('Code validé ! Vos livres sont disponibles dans Mes livres.');
+  }, [hydrateFromServer, showToast]);
+
+  const handleChooseSurplus = async (
+    surplusId: string,
+    choice: 'use_credit' | 'request_refund'
+  ) => {
+    const result = await chooseSurplusOption(surplusId, choice);
+    await hydrateFromServer();
+    showToast(result.message);
+    return result;
   };
 
   const headerMeta = useMemo(() => {
@@ -405,10 +557,13 @@ function LibrairieKoeurApp() {
             selectedBooks={selectedBooks}
             activeLock={activeLock}
             gatewayInfo={gatewayInfo}
+            creditBalanceFc={creditBalanceFc}
             isSignedIn={Boolean(firebaseUser)}
             authLoading={authLoading}
             onGoogleSignIn={handleGoogleSignIn}
             onValidatePhone={handleValidatePhone}
+            onRetryNotification={handleRetryNotification}
+            onCancelOrder={handleCancelOrder}
             onOpenInstructions={(op) => {
               setSelectedOperator(op);
               setScreen('instructions');
@@ -436,6 +591,7 @@ function LibrairieKoeurApp() {
           <VerifyCodeScreen
             activeLock={activeLock}
             gatewayInfo={gatewayInfo}
+            onUnlocked={handleOtpUnlocked}
             onGoToCart={() => setScreen('cart')}
             onGoToBooks={() => setScreen('books')}
           />
@@ -455,8 +611,12 @@ function LibrairieKoeurApp() {
         {screen === 'account' && (
           <AccountScreen
             userProfile={userProfile}
+            creditBalanceFc={creditBalanceFc}
             orders={orders}
             ownedCount={ownedBookIds.length}
+            surplusRecords={surplusRecords}
+            refundRequests={refundRequests}
+            creditLedger={creditLedger}
             notifications={notifications}
             gatewayInfo={gatewayInfo}
             activeLock={activeLock}
@@ -466,6 +626,8 @@ function LibrairieKoeurApp() {
             onOpenBooks={() => setScreen('books')}
             onOpenCart={() => setScreen(isCartLocked ? 'payment' : 'cart')}
             onRevalidateCart={handleRevalidateCart}
+            onChooseSurplus={handleChooseSurplus}
+            onOpenVerifyCode={() => setScreen('verify')}
           />
         )}
       </main>

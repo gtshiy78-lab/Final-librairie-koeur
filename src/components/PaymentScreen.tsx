@@ -5,10 +5,13 @@ import {
   Copy,
   Info,
   Lock,
+  RefreshCw,
   ShieldAlert,
   Smartphone,
+  Wallet,
+  XCircle,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BENEFICIARY_NAME,
   BENEFICIARY_NETWORK,
@@ -16,7 +19,7 @@ import {
   PAYMENT_WINDOW_MINUTES,
   formatFc,
 } from '../data/catalog';
-import { RDC_OPERATORS, detectOperatorByPhone, getOperatorById } from '../data/operators';
+import { RDC_OPERATORS, analyzeRdcPrefix, getOperatorById } from '../data/operators';
 import type { ActiveCartLock, Book, GatewayInfo, MobileMoneyOperatorId } from '../types/app';
 import { GoogleMark } from './GoogleMark';
 
@@ -24,10 +27,18 @@ interface PaymentScreenProps {
   selectedBooks: Book[];
   activeLock: ActiveCartLock | null;
   gatewayInfo: GatewayInfo | null;
+  creditBalanceFc: number;
   isSignedIn: boolean;
   authLoading: boolean;
   onGoogleSignIn: () => void;
-  onValidatePhone: (phone: string, operator: MobileMoneyOperatorId) => Promise<void>;
+  onValidatePhone: (
+    phone: string,
+    operator: MobileMoneyOperatorId,
+    operatorConfirmedByUser: boolean,
+    applyCreditFc: number
+  ) => Promise<void>;
+  onRetryNotification: (orderId: string) => Promise<void>;
+  onCancelOrder: (orderId: string) => Promise<void>;
   onOpenInstructions: (operator: MobileMoneyOperatorId) => void;
   onOpenVerifyCode: () => void;
   onExpireSession: () => void;
@@ -45,26 +56,49 @@ export function PaymentScreen({
   selectedBooks,
   activeLock,
   gatewayInfo,
+  creditBalanceFc,
   isSignedIn,
   authLoading,
   onGoogleSignIn,
   onValidatePhone,
+  onRetryNotification,
+  onCancelOrder,
   onOpenInstructions,
   onOpenVerifyCode,
   onExpireSession,
   onRevalidateCart,
 }: PaymentScreenProps) {
   const [phone, setPhone] = useState(activeLock?.phoneNumber || '');
+  const [manualOperator, setManualOperator] = useState<MobileMoneyOperatorId | null>(null);
+  const [showPortabilityPicker, setShowPortabilityPicker] = useState(false);
+  const [applyCredit, setApplyCredit] = useState(false);
   const [copied, setCopied] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number>(() =>
-    activeLock && !activeLock.expired ? Math.max(0, activeLock.expiresAtMs - Date.now()) : PAYMENT_WINDOW_MINUTES * 60 * 1000
+    activeLock && !activeLock.expired
+      ? Math.max(0, activeLock.expiresAtMs - Date.now())
+      : PAYMENT_WINDOW_MINUTES * 60 * 1000
   );
 
   const isLocked = Boolean(activeLock && !activeLock.expired);
   const isExpired = Boolean(activeLock?.expired);
-  const totalFc = isLocked && activeLock ? activeLock.totalAmountFc : selectedBooks.reduce((s, b) => s + b.priceFc, 0);
+  const subtotalFc = isLocked && activeLock
+    ? activeLock.subtotalFc ?? activeLock.totalAmountFc
+    : selectedBooks.reduce((s, b) => s + b.priceFc, 0);
+
+  const creditToApplyFc = isLocked && activeLock
+    ? activeLock.creditAppliedFc ?? 0
+    : applyCredit && isSignedIn
+      ? Math.min(creditBalanceFc, subtotalFc)
+      : 0;
+
+  const amountDueFc = isLocked && activeLock
+    ? activeLock.amountDueFc ?? activeLock.totalAmountFc
+    : Math.max(0, subtotalFc - creditToApplyFc);
 
   useEffect(() => {
     if (!activeLock || activeLock.expired) return;
@@ -83,16 +117,39 @@ export function PaymentScreen({
   }, [activeLock, onExpireSession]);
 
   const handlePhoneChange = (raw: string) => {
-    // Strictly keep numeric characters only, max 10 digits
     const digitsOnly = raw.replace(/\D/g, '').slice(0, 10);
     setPhone(digitsOnly);
+    setManualOperator(null);
     setFormError(null);
   };
 
   const startsWithZero = phone.length === 0 || phone.startsWith('0');
-  const detectedOperator = phone.length >= 3 ? detectOperatorByPhone(phone.padEnd(10, '0')) : null;
-  const fullDetectedOperator = phone.length === 10 ? detectOperatorByPhone(phone) : null;
-  const unsupportedPrefix = phone.length >= 3 && startsWithZero && !detectedOperator;
+  const analysis = useMemo(
+    () => (phone.length >= 3 && startsWithZero ? analyzeRdcPrefix(phone) : null),
+    [phone, startsWithZero]
+  );
+
+  const requiresManualSelection = Boolean(
+    analysis && (analysis.requiresConfirmation || showPortabilityPicker)
+  );
+
+  const resolvedOperatorId: MobileMoneyOperatorId | null = useMemo(() => {
+    if (manualOperator) return manualOperator;
+    if (analysis && !analysis.requiresConfirmation && analysis.detectedOperator) {
+      return analysis.detectedOperator;
+    }
+    return null;
+  }, [manualOperator, analysis]);
+
+  const resolvedOperatorInfo = resolvedOperatorId ? getOperatorById(resolvedOperatorId) : null;
+
+  const allowedOperatorOptions = useMemo(() => {
+    if (showPortabilityPicker) return RDC_OPERATORS;
+    if (analysis && analysis.alternatives.length > 0) {
+      return RDC_OPERATORS.filter((op) => analysis.alternatives.includes(op.id));
+    }
+    return RDC_OPERATORS;
+  }, [analysis, showPortabilityPicker]);
 
   const handleCopyNumber = async () => {
     try {
@@ -124,20 +181,49 @@ export function PaymentScreen({
       setFormError('Le numéro doit comporter exactement 10 chiffres.');
       return;
     }
-    if (!fullDetectedOperator) {
+    if (!resolvedOperatorId) {
       setFormError(
-        `Le préfixe ${phone.slice(0, 3)} n’est pas reconnu. Utilisez un numéro Airtel, Vodacom, Orange ou Africell en RDC.`
+        analysis?.note || 'Veuillez confirmer manuellement votre opérateur Mobile Money avant de valider.'
       );
       return;
     }
 
+    const confirmedByUser = Boolean(
+      manualOperator || analysis?.requiresConfirmation || showPortabilityPicker
+    );
+
     setSubmitting(true);
     try {
-      await onValidatePhone(phone, fullDetectedOperator.id);
+      await onValidatePhone(phone, resolvedOperatorId, confirmedByUser, creditToApplyFc);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Erreur lors de la validation du numéro.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRetryClick = async () => {
+    if (!activeLock) return;
+    setRetrying(true);
+    try {
+      await onRetryNotification(activeLock.orderId);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Échec lors de la relance MacroDroid.');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const handleCancelClick = async () => {
+    if (!activeLock) return;
+    setCancelling(true);
+    try {
+      await onCancelOrder(activeLock.orderId);
+      setConfirmingCancel(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Impossible d’annuler cette commande.');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -180,10 +266,17 @@ export function PaymentScreen({
         )}
 
         <div className="mt-5 rounded-2xl bg-[#FDF2E3] border border-amber-200/70 px-5 py-3.5 inline-block min-w-[240px]">
-          <p className="text-xs font-medium text-amber-900/80">Montant à payer</p>
-          <p className="text-2xl sm:text-3xl font-extrabold text-[#6025E1] tabular-nums">
-            {formatFc(totalFc)}
+          <p className="text-xs font-medium text-amber-900/80">
+            {creditToApplyFc > 0 ? 'Reste à payer (Mobile Money)' : 'Montant à payer'}
           </p>
+          <p className="text-2xl sm:text-3xl font-extrabold text-[#6025E1] tabular-nums">
+            {formatFc(amountDueFc)}
+          </p>
+          {creditToApplyFc > 0 && (
+            <p className="text-[11px] text-amber-900/80 mt-1 tabular-nums">
+              Sous-total {formatFc(subtotalFc)} &minus; Crédit {formatFc(creditToApplyFc)}
+            </p>
+          )}
         </div>
       </div>
 
@@ -231,7 +324,7 @@ export function PaymentScreen({
             </div>
 
             {/* Validation feedback */}
-            <div className="mt-2.5 flex items-center justify-between text-xs gap-2">
+            <div className="mt-2.5 flex items-center justify-between text-xs gap-2 flex-wrap">
               <span className="tabular-nums text-slate-500">{phone.length} / 10 chiffres</span>
 
               {!startsWithZero && (
@@ -241,32 +334,121 @@ export function PaymentScreen({
                 </span>
               )}
 
-              {unsupportedPrefix && (
-                <span className="text-red-600 font-semibold flex items-center gap-1">
-                  <AlertCircle className="w-3.5 h-3.5" />
-                  Préfixe non pris en charge
+              {resolvedOperatorInfo && !analysis?.requiresConfirmation && (
+                <span className="inline-flex items-center gap-2 font-semibold text-[#0B143D]">
+                  <img
+                    src={resolvedOperatorInfo.logoUrl}
+                    alt={resolvedOperatorInfo.logoAlt}
+                    className="h-4 w-auto object-contain"
+                  />
+                  <span>{resolvedOperatorInfo.name}</span>
                 </span>
               )}
 
-              {detectedOperator && (
-                <span className="inline-flex items-center gap-2 font-semibold text-[#0B143D]">
-                  <img
-                    src={detectedOperator.logoUrl}
-                    alt={detectedOperator.logoAlt}
-                    className="h-4 w-auto object-contain"
-                  />
-                  <span>{detectedOperator.name}</span>
+              {analysis?.requiresConfirmation && (
+                <span className="text-amber-700 font-semibold flex items-center gap-1">
+                  <Info className="w-3.5 h-3.5" />
+                  Confirmation manuelle requise
                 </span>
               )}
             </div>
 
-            {detectedOperator?.prefixNote && (
-              <p className="mt-2 text-xs text-slate-500 flex items-start gap-1.5">
+            {analysis?.note && (
+              <p className="mt-2 text-xs text-slate-600 flex items-start gap-1.5">
                 <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#1D4ED8]" />
-                {detectedOperator.prefixNote}
+                <span>{analysis.note}</span>
               </p>
             )}
+
+            {/* Explicit operator confirmation / portability override */}
+            {phone.length >= 3 && startsWithZero && (
+              <div className="mt-3 space-y-2.5">
+                {!analysis?.requiresConfirmation && !showPortabilityPicker && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPortabilityPicker(true)}
+                    className="text-xs font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
+                  >
+                    Ce numéro a été porté vers un autre réseau ? Changer d’opérateur
+                  </button>
+                )}
+
+                {requiresManualSelection && (
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-[#0B143D]">
+                        Confirmez votre opérateur Mobile Money :
+                      </p>
+                      {showPortabilityPicker && !analysis?.requiresConfirmation && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPortabilityPicker(false);
+                            setManualOperator(null);
+                          }}
+                          className="text-[11px] font-semibold text-slate-500 hover:underline cursor-pointer"
+                        >
+                          Fermer
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {allowedOperatorOptions.map((op) => {
+                        const selected = manualOperator === op.id || (!manualOperator && analysis?.detectedOperator === op.id && showPortabilityPicker);
+                        return (
+                          <button
+                            key={op.id}
+                            type="button"
+                            onClick={() => {
+                              setManualOperator(op.id);
+                              setFormError(null);
+                            }}
+                            className={`min-h-[60px] p-2 rounded-xl border text-center flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                              selected
+                                ? 'border-[#6025E1] bg-[#EEF2FF] text-[#0B143D]'
+                                : 'border-slate-200 bg-white hover:border-[#1D4ED8] text-slate-700'
+                            }`}
+                          >
+                            <img
+                              src={op.logoUrl}
+                              alt={op.logoAlt}
+                              className="h-5 max-w-full object-contain"
+                            />
+                            <span className="text-[11px] font-semibold leading-tight">{op.shortName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
+
+          {/* Optional customer credit deduction (Option A) */}
+          {isSignedIn && creditBalanceFc > 0 && selectedBooks.length > 0 && (
+            <label className="flex items-start gap-3 rounded-2xl bg-[#EEF2FF] border border-indigo-200 p-4 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={applyCredit}
+                onChange={(e) => setApplyCredit(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-[#6025E1]"
+              />
+              <div className="text-xs text-[#0B143D] leading-relaxed">
+                <span className="font-bold inline-flex items-center gap-1.5">
+                  <Wallet className="w-3.5 h-3.5 text-[#6025E1]" />
+                  Appliquer mon solde crédit ({formatFc(creditBalanceFc)} disponible)
+                </span>
+                <p className="text-slate-600 mt-0.5">
+                  Déduction automatique vérifiée côté serveur. Montant restant à payer :{' '}
+                  <strong className="tabular-nums">
+                    {formatFc(Math.max(0, subtotalFc - Math.min(creditBalanceFc, subtotalFc)))}
+                  </strong>
+                  .
+                </p>
+              </div>
+            </label>
+          )}
 
           {!isSignedIn && (
             <div className="rounded-2xl bg-[#EEF2FF] border border-indigo-200 p-4 space-y-3">
@@ -297,7 +479,13 @@ export function PaymentScreen({
             className="w-full min-h-[52px] px-6 py-3.5 rounded-2xl bg-[#6025E1] hover:bg-[#501bc4] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
             <Lock className="w-4 h-4" />
-            <span>{submitting ? 'Création de la session…' : 'Valider mon numéro et verrouiller'}</span>
+            <span>
+              {submitting
+                ? 'Création sécurisée…'
+                : amountDueFc === 0 && creditToApplyFc > 0
+                  ? 'Régler avec mon solde crédit'
+                  : 'Valider mon numéro et verrouiller'}
+            </span>
           </button>
         </form>
       ) : activeLock && !isExpired ? (
@@ -312,6 +500,11 @@ export function PaymentScreen({
                 Numéro validé : <span className="font-semibold tabular-nums">{activeLock.phoneNumber}</span>
                 {lockedOperatorInfo ? ` (${lockedOperatorInfo.name})` : ''}
               </p>
+              {activeLock.status === 'paid' && (
+                <p className="text-emerald-700 font-semibold mt-1">
+                  Paiement confirmé ! Saisissez votre code SMS à 6 chiffres pour débloquer vos livres.
+                </p>
+              )}
             </div>
           </div>
 
@@ -321,6 +514,29 @@ export function PaymentScreen({
               <p className="leading-relaxed">
                 La passerelle HTTP MacroDroid n’est pas encore connectée à ce serveur. Aucun paiement ne sera confirmé automatiquement tant que la passerelle externe n’aura pas été configurée.
               </p>
+            </div>
+          )}
+
+          {activeLock.gatewayStatus === 'failed' && (
+            <div className="rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-xs text-red-800 space-y-2.5">
+              <p className="leading-relaxed">
+                <strong>Notification MacroDroid échouée :</strong> votre commande est bien enregistrée sans doublon, mais le relais externe n’a pas répondu ({activeLock.gatewayLastError || 'erreur réseau'}).
+              </p>
+              <button
+                type="button"
+                disabled={retrying}
+                onClick={handleRetryClick}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${retrying ? 'animate-spin' : ''}`} />
+                {retrying ? 'Relance…' : 'Relancer la notification MacroDroid'}
+              </button>
+            </div>
+          )}
+
+          {formError && (
+            <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+              {formError}
             </div>
           )}
 
@@ -340,6 +556,42 @@ export function PaymentScreen({
               Saisir le code à 6 chiffres
             </button>
           </div>
+
+          {activeLock.status !== 'paid' && (
+            <div className="pt-2 border-t border-slate-100">
+              {!confirmingCancel ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingCancel(true)}
+                  className="text-xs font-semibold text-slate-500 hover:text-red-600 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  Annuler cette commande
+                </button>
+              ) : (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-700">Confirmer l’annulation de {activeLock.orderId} ?</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingCancel(false)}
+                      className="min-h-[34px] px-3 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold cursor-pointer"
+                    >
+                      Retour
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cancelling}
+                      onClick={handleCancelClick}
+                      className="min-h-[34px] px-3 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {cancelling ? 'Annulation…' : 'Oui, annuler'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : null}
 
@@ -371,7 +623,7 @@ export function PaymentScreen({
         </div>
         <button
           type="button"
-          onClick={() => onOpenInstructions(activeLock?.operator || detectedOperator?.id || 'airtel')}
+          onClick={() => onOpenInstructions(activeLock?.operator || resolvedOperatorId || 'airtel')}
           className="mt-4 w-full min-h-[44px] rounded-xl bg-[#EEF2FF] hover:bg-indigo-100 text-[#1D4ED8] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
         >
           <Info className="w-4 h-4" />
