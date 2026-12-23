@@ -165,9 +165,9 @@ Le serveur applique donc un **rattrapage idempotent adossé à PostgreSQL**
 - **au démarrage** (donc à chaque réveil après mise en veille),
 - **toutes les 30 secondes** tant que le processus est actif (le rapport
   part dès 18 h 00 et peut être rattrapé toute la soirée),
-- **à chaque appel public à `/api/gateway/status`** (en arrière-plan, sans
-  ralentir la réponse) : un moniteur externe gratuit qui « ping » cette
-  route réveille le service et déclenche le contrôle de rattrapage.
+- **à chaque appel à `GET /healthz`** (en arrière-plan, sans ralentir la
+  réponse) : un moniteur externe gratuit qui « ping » cette route réveille
+  le service et déclenche le contrôle de rattrapage.
 
 Politique de rattrapage (`ensureDailyReportCaughtUp`) : le rapport du jour
 est dû à partir de 18 h 00 ; celui de la veille reste rattrapable jusqu'à
@@ -175,23 +175,97 @@ est dû à partir de 18 h 00 ; celui de la veille reste rattrapable jusqu'à
 vieux de plusieurs jours par accident). L'envoi reste **exactement une
 fois** par date grâce au bail atomique SQL (`daily_reports`, test 9) ;
 le rattrapage ne fait que vérifier l'état en base avant de déclencher
-(test 14).
+(tests 14 et 16).
 
 Alternatives comparées (sans service payant inutile) :
 
 | Option | Principe | Fiabilité / coût |
 |---|---|---|
-| **Rattrapage au réveil + ping externe gratuit (implémenté)** | Contrôle à chaque démarrage/tick/ping ; un moniteur gratuit (ex. UptimeRobot, plan gratuit) appelle `/api/gateway/status` toutes les ~5 min | Gratuit. Le rapport part au plus tard au premier trafic après 18 h ; avec un ping toutes les 5 min, écart maximal ~5 min + temps de réveil (~1 min). |
-| GitHub Actions (workflow planifié) | Un cron GitHub appelle `/api/gateway/status` (réveil) vers 18 h Lubumbashi | Gratuit pour un dépôt public, mais les planifications GitHub peuvent dériver de plusieurs minutes et sont parfois retardées/supprimées en cas d'inactivité du dépôt ; utile en complément, pas comme seule garantie. |
-| MacroDroid sur le téléphone Android | Le téléphone (déjà requis pour les SMS Mobile Money) déclenche un appel HTTP vers `/api/gateway/status` à 18 h | Gratuit, mais dépend du téléphone (batterie, réseau, économies d'énergie Android) ; complément raisonnable. |
+| **Rattrapage au réveil + ping externe gratuit (implémenté)** | Contrôle à chaque démarrage/tick/ping ; un moniteur gratuit (ex. UptimeRobot, plan gratuit) appelle `/healthz` toutes les ~5 min | Gratuit. Le rapport part au plus tard au premier trafic après 18 h ; avec un ping toutes les 5 min, écart maximal ~5 min + temps de réveil (~1 min). |
+| GitHub Actions (workflow planifié) | Un cron GitHub appelle `/healthz` (réveil) vers 18 h Lubumbashi | Gratuit pour un dépôt public, mais les planifications GitHub peuvent dériver de plusieurs minutes et sont parfois retardées/supprimées en cas d'inactivité du dépôt ; utile en complément, pas comme seule garantie. |
+| MacroDroid sur le téléphone Android | Le téléphone (déjà requis pour les SMS Mobile Money) déclenche un appel HTTP vers `/healthz` à 18 h | Gratuit, mais dépend du téléphone (batterie, réseau, économies d'énergie Android) ; complément raisonnable. |
 | Render Cron Job séparé | Petit job Render planifié qui appelle le service à 18 h | **Payant** (minimum ~1 $/mois par Cron Job, facturé à la minute) : inutile ici, le rattrapage suffit. |
 | Render Starter / service toujours actif | Le processus ne dort jamais, le tick de 30 s suffit | ~7 $/mois : fiable mais payant ; seulement si un envoi à la minute près devient indispensable. |
 
 Recommandation : rester sur **Render Free + rattrapage + un ping externe
-gratuit toutes les ~5 minutes** vers `/api/gateway/status`. Aucun nouveau
-secret n'est requis : la route de santé est publique et ne renvoie que des
-indicateurs non sensibles, et le rattrapage n'envoie le rapport qu'une
-seule fois grâce au bail SQL.
+gratuit toutes les ~5 minutes** vers `/healthz`. Aucun nouveau secret
+n'est requis : `/healthz` est publique mais ne renvoie que
+`{"status":"ok","time":...}`, et le rattrapage n'envoie le rapport qu'une
+seule fois grâce au bail SQL (côté serveur ; voir §5.2 pour la limite
+côté téléphone).
+
+### 5.2 Santé, statut interne et protection anti-abus
+
+Séparation des routes :
+
+- **`GET /healthz` (publique, minimale)** : `{"status":"ok","time":...}`.
+  Aucune donnée commerciale, aucun numéro, aucune configuration. C'est
+  cette route que les moniteurs externes et le health check Render
+  doivent pinger. Le ping déclenche le rattrapage en arrière-plan, mais
+  un visiteur ne peut ni lire d'information interne ni forcer un doublon
+  (bail SQL + garde en vol).
+- **`GET /api/gateway/status` (administrateurs uniquement)** : diagnostic
+  de configuration MacroDroid. Auparavant publique, elle exposait le
+  nom/numéro du bénéficiaire et l'état des secrets ; elle exige désormais
+  la même autorisation que les autres routes admin (`ADMIN_API_SECRET`
+  ou e-mail admin vérifié).
+- **`GET /api/payment-info` (utilisateurs connectés)** : nom/numéro du
+  bénéficiaire et fenêtre de paiement, nécessaires à l'écran de paiement,
+  désormais servis uniquement après authentification Google.
+
+Rate limiting (`server/rateLimit.ts`) : compteurs **PostgreSQL**
+(fenêtres fixes atomiques, clés hachées SHA-256 — aucun numéro/IP en clair
+en base), donc effectifs entre redémarrages et entre instances, sans
+service payant. Dépassement → **HTTP 429** + en-tête `Retry-After`.
+Limites par IP sauf indication contraire :
+
+| Route | Limite |
+|---|---|
+| `POST /api/orders`, `/api/macrodroid/order-created` | 30 / 10 min |
+| `POST /api/orders/:id/verify-code` | 30 / 10 min (en plus du verrouillage OTP existant : 5 échecs → 15 min) |
+| `POST /api/orders/:id/retry-notification` | 20 / 10 min |
+| `POST /api/macrodroid/payment-confirmed` | 300 / min |
+| `POST /api/operators/detect` | 120 / min |
+| `GET /api/catalog` | 600 / min |
+| `GET /healthz` | 120 / min |
+| `GET /api/gateway/status` (admin) | 60 / min |
+| `GET /api/payment-info`, `GET /api/me/overview` | 120 / min, 300 / min |
+
+En cas d'erreur d'infrastructure du limiteur, le serveur **laisse passer**
+la requête (fail-open) : la base étant de toute façon requise par les
+handlers, bloquer reviendrait à transformer un incident du limiteur en
+panne totale.
+
+### 5.3 Déduplication du rapport quotidien côté MacroDroid — configuration et limites
+
+Le bail SQL garantit **une seule réservation** d'envoi par date côté
+serveur ; il ne peut pas prouver **un seul SMS** côté téléphone. Le
+serveur envoie donc une clé d'idempotence **stable**
+(`X-Idempotency-Key: daily-report-<YYYY-MM-DD>`, réutilisée à chaque
+nouvelle tentative) et MacroDroid doit dédupliquer sur cette clé.
+
+**Configuration exacte dans MacroDroid** (macro qui reçoit l'événement
+`daily_report`) :
+
+1. Lire l'en-tête `X-Idempotency-Key` du webhook dans une variable locale
+   (action « Définir une variable » depuis les données du déclencheur
+   webhook, nom suggéré : `report_key`).
+2. Lire la variable **persistante** `last_daily_report_key` (variable
+   MacroDroid sauvegardée, pas une variable volatile de macro).
+3. Condition : si `report_key == last_daily_report_key`, **arrêter la
+   macro sans envoyer de SMS** (déjà traité).
+4. Sinon : envoyer le SMS du rapport, puis définir
+   `last_daily_report_key = report_key` **après** l'envoi réussi.
+5. Répondre au webhook par HTTP 200 uniquement après ces étapes.
+
+**Limites résiduelles (honnêtes)** : si le téléphone crashe entre l'envoi
+du SMS et l'enregistrement de `last_daily_report_key`, un doublon reste
+possible ; si MacroDroid n'est pas configuré pour dédupliquer, la clé
+serveur ne suffit pas à elle seule. Le risque maximal est **un SMS
+administratif en double** dans le cas rare d'un crash dans cette fenêtre :
+aucun impact financier (le rapport est informatif ; l'idempotence des
+commandes et des paiements, elle, est garantie en base). Aucune
+garantie « exactement une fois » de bout en bout n'est donc revendiquée.
 
 ## 6. Tests
 
@@ -203,7 +277,7 @@ npm run lint   # vérification TypeScript
 npm run build  # build frontend + bundle serveur
 ```
 
-La suite (`tests/api.test.ts`, 14 tests) couvre : catalogue sans fuite du nom
+La suite (`tests/api.test.ts`, 17 tests) couvre : catalogue sans fuite du nom
 de fichier privé, détection d'opérateur, validation financière stricte,
 création de commande idempotente (persist-first), rejet des SMS non probants
 par le webhook MacroDroid, confirmation unique sous concurrence, accès PDF +
@@ -211,7 +285,9 @@ verrouillage OTP + usage unique, surplus/remboursements/annulations
 concurrentes, rapport quotidien (bail atomique anti-doublon), migration JSON
 idempotente, TLS Neon strict, clé OTP obligatoire en production,
 connectivité/migrations, et rattrapage du rapport quotidien après mise en
-veille (politique d'échéance, envoi au réveil, aucun doublon).
+veille (politique d'échéance, envoi au réveil, aucun doublon), santé
+publique minimale et statut interne protégé, et rate limiting PostgreSQL
+(appels normaux acceptés, dépassement → HTTP 429).
 
 ## 7. Coûts indicatifs (vérifiés en décembre 2026)
 

@@ -22,6 +22,7 @@ import {
   startDailyReportScheduler,
   stopDailyReportScheduler,
 } from './server/dailyReport.ts';
+import { clientIpKey, rateLimit } from './server/rateLimit.ts';
 import {
   constantTimeEqual,
   dispatchMacroDroidEvent,
@@ -589,6 +590,12 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   // 1. Public canonical catalog (never exposes private file paths)
   app.get(
     '/api/catalog',
+    rateLimit({
+      name: 'catalog',
+      max: 600,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (_req: Request, res: Response) => {
       const books = await listPublicBooksFromDb();
       res.json({ books });
@@ -596,29 +603,93 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   );
 
   // 2. Gateway status (never exposes secrets or DB credentials)
-  app.get('/api/gateway/status', (_req: Request, res: Response) => {
-    const cfg = getMacroDroidConfig();
-    const lub = getLubumbashiDateParts();
-    // External keep-alive monitors ping this public endpoint; on hosts that
-    // suspend idle instances (Render Free) the request itself wakes the
-    // process, so trigger the daily-report catch-up in the background.
-    // Fire-and-forget: the health response must stay fast and unchanged.
-    void runDailyReportCatchUp();
-    res.json({
-      macroDroidConfigured: cfg.webhookConfigured,
-      macroDroidUrlInvalid: cfg.webhookInvalid,
-      webhookSecretConfigured: cfg.secretConfigured,
-      adminNumbersConfigured: cfg.adminSmsNumbers.length > 0,
-      dailyReportHourLubumbashi: '18:00',
-      currentDateLubumbashi: lub.dateKey,
-      paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
-      beneficiaryName: BENEFICIARY_NAME,
-      beneficiaryNumber: BENEFICIARY_NUMBER,
-    });
-  });
+  // 2a. Public minimal health check for external monitors (UptimeRobot,
+  // Render health checks...). Reveals NOTHING commercial or internal: no
+  // beneficiary, no configuration state, no secret. The request itself
+  // wakes a suspended instance (Render Free), and the daily-report
+  // catch-up still runs in the background — but a public ping can never
+  // force a duplicate send (SQL lease) nor read internal state.
+  app.get(
+    '/healthz',
+    rateLimit({
+      name: 'healthz',
+      max: 120,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    (_req: Request, res: Response) => {
+      void runDailyReportCatchUp();
+      res.json({ status: 'ok', time: new Date().toISOString() });
+    }
+  );
+
+  // 2b. Internal gateway diagnostics — administrators only. Previously
+  // public, this exposed the beneficiary name/number and the MacroDroid
+  // configuration state to any visitor; it now requires the same admin
+  // authorization as the other admin routes.
+  app.get(
+    '/api/gateway/status',
+    rateLimit({
+      name: 'gateway-status-admin',
+      max: 60,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    asyncHandler(async (req: Request, res: Response) => {
+      let user: AuthenticatedUser | null = null;
+      const token = extractBearerToken(req);
+      if (token) user = await verifyIdToken(token);
+      if (!isAuthorizedAdmin(req, user)) {
+        res.status(403).json({ error: 'Accès administrateur requis.' });
+        return;
+      }
+      const cfg = getMacroDroidConfig();
+      const lub = getLubumbashiDateParts();
+      res.json({
+        macroDroidConfigured: cfg.webhookConfigured,
+        macroDroidUrlInvalid: cfg.webhookInvalid,
+        webhookSecretConfigured: cfg.secretConfigured,
+        adminNumbersConfigured: cfg.adminSmsNumbers.length > 0,
+        dailyReportHourLubumbashi: '18:00',
+        currentDateLubumbashi: lub.dateKey,
+        paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
+      });
+    })
+  );
+
+  // 2c. Payment instructions for signed-in users only (beneficiary name
+  // and Mobile Money number). The payment screen needs these values, but
+  // they must not be served to anonymous visitors. The same values are
+  // also embedded in each authenticated user's own orders.
+  app.get(
+    '/api/payment-info',
+    rateLimit({
+      name: 'payment-info',
+      max: 120,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      res.json({
+        beneficiaryName: BENEFICIARY_NAME,
+        beneficiaryNumber: BENEFICIARY_NUMBER,
+        paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
+      });
+    })
+  );
 
   // 3. Operator detection with shared-prefix ambiguity & portability awareness
-  app.post('/api/operators/detect', (req: Request, res: Response) => {
+  app.post(
+    '/api/operators/detect',
+    rateLimit({
+      name: 'operator-detect',
+      max: 120,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    (req: Request, res: Response) => {
     const rawPhone = String(req.body?.phoneNumber || '');
     const normalized = normalizeRdcPhone(rawPhone);
     if (!normalized) {
@@ -626,11 +697,18 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
       return;
     }
     res.json({ phoneNumber: normalized, ...detectRdcOperator(normalized) });
-  });
+    }
+  );
 
   // 4. Authoritative authenticated user overview (PostgreSQL-backed)
   app.get(
     '/api/me/overview',
+    rateLimit({
+      name: 'me-overview',
+      max: 300,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -764,15 +842,31 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     });
   });
 
-  app.post('/api/orders', handleCreateOrder);
-  app.post('/api/macrodroid/order-created', handleCreateOrder);
+  const orderCreationLimiter = rateLimit({
+    name: 'order-create',
+    max: 30,
+    windowMs: 10 * 60_000,
+    keyOf: (req) => `ip:${clientIpKey(req)}`,
+  });
+  app.post('/api/orders', orderCreationLimiter, handleCreateOrder);
+  app.post('/api/macrodroid/order-created', orderCreationLimiter, handleCreateOrder);
 
   // 6. Retry MacroDroid order notification safely (no duplicate order created)
   app.post(
     '/api/orders/:orderId/retry-notification',
+    rateLimit({
+      name: 'order-retry-notification',
+      max: 20,
+      windowMs: 10 * 60_000,
+      keyOf: (req) => {
+        const uid = (req as Request & { __uid?: string }).__uid;
+        return uid ? `uid:${uid}` : `ip:${clientIpKey(req)}`;
+      },
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const user = await requireAuth(req, res);
       if (!user) return;
+      (req as Request & { __uid?: string }).__uid = user.uid;
       const orderId = req.params.orderId;
       if (!isValidSafeId(orderId)) {
         res.status(400).json({ error: 'Identifiant de commande invalide.' });
@@ -826,6 +920,12 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   // 8. HARDENED MacroDroid inbound SMS payment confirmation handler (PostgreSQL atomic + manual review + hashed OTP)
   app.post(
     '/api/macrodroid/payment-confirmed',
+    rateLimit({
+      name: 'macrodroid-webhook',
+      max: 300,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const configuredSecret = (process.env.MACRODROID_SECRET || '').trim();
       if (!configuredSecret) {
@@ -968,6 +1068,12 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   // 9. FULL 6-digit OTP verification endpoint (PostgreSQL FOR UPDATE + scrypt + timingSafeEqual + lockout + single-use)
   app.post(
     '/api/orders/:orderId/verify-code',
+    rateLimit({
+      name: 'otp-verify',
+      max: 30,
+      windowMs: 10 * 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const user = await requireAuth(req, res);
       if (!user) return;

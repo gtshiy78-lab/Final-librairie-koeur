@@ -329,6 +329,15 @@ export async function generateAndSendDailyReport(
   let finalStatus: 'sent' | 'failed' | 'not_configured' = 'failed';
   let lastError: string | null = null;
 
+  // Stable idempotency key for this date: every retry (restart, network
+  // failure, timeout, crash recovery) reuses the SAME key, so a MacroDroid
+  // macro that deduplicates on X-Idempotency-Key can never send the same
+  // daily report twice. See docs/MIGRATION.md §5.2 for the phone-side
+  // configuration and the residual limits (the server cannot prove that
+  // the phone honours the key; the SQL lease only proves single dispatch
+  // reservation, not single SMS delivery).
+  const idempotencyKey = `daily-report-${report.dateKey}`;
+
   try {
     const dispatch = await dispatchMacroDroidEvent(
       'daily_report',
@@ -339,7 +348,7 @@ export async function generateAndSendDailyReport(
         smsText: formatDailyReportSms(report),
         report,
       },
-      `daily-report-${report.dateKey}`
+      idempotencyKey
     );
     finalStatus =
       dispatch.status === 'sent'
