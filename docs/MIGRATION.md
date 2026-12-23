@@ -150,6 +150,49 @@ Note MacroDroid : le téléphone doit pouvoir joindre le serveur en HTTPS
 MacroDroid via son URL de webhook publique (HTTPS) ; pensez à une IP/
 connexion stable pour le téléphone.
 
+### 5.1 Rapport quotidien de 18 h et mise en veille (Render Free)
+
+Le rapport quotidien est prévu à **18 h 00, heure de Lubumbashi**
+(`Africa/Lubumbashi`). Sur **Render Free**, le service web est mis en veille
+après ~15 minutes sans trafic HTTP entrant et se réveille à la requête
+suivante (~1 minute). Conséquence : un simple `setInterval` JavaScript qui
+attendrait « 18 h 00 précises » **ne suffit pas** — si le processus est en
+veille à 18 h, il n'existe pas et le rapport serait perdu.
+
+Le serveur applique donc un **rattrapage idempotent adossé à PostgreSQL**
+(`server/dailyReport.ts`) :
+
+- **au démarrage** (donc à chaque réveil après mise en veille),
+- **toutes les 30 secondes** tant que le processus est actif (le rapport
+  part dès 18 h 00 et peut être rattrapé toute la soirée),
+- **à chaque appel public à `/api/gateway/status`** (en arrière-plan, sans
+  ralentir la réponse) : un moniteur externe gratuit qui « ping » cette
+  route réveille le service et déclenche le contrôle de rattrapage.
+
+Politique de rattrapage (`ensureDailyReportCaughtUp`) : le rapport du jour
+est dû à partir de 18 h 00 ; celui de la veille reste rattrapable jusqu'à
+06 h 00 le lendemain (fenêtre limitée pour ne jamais envoyer un rapport
+vieux de plusieurs jours par accident). L'envoi reste **exactement une
+fois** par date grâce au bail atomique SQL (`daily_reports`, test 9) ;
+le rattrapage ne fait que vérifier l'état en base avant de déclencher
+(test 14).
+
+Alternatives comparées (sans service payant inutile) :
+
+| Option | Principe | Fiabilité / coût |
+|---|---|---|
+| **Rattrapage au réveil + ping externe gratuit (implémenté)** | Contrôle à chaque démarrage/tick/ping ; un moniteur gratuit (ex. UptimeRobot, plan gratuit) appelle `/api/gateway/status` toutes les ~5 min | Gratuit. Le rapport part au plus tard au premier trafic après 18 h ; avec un ping toutes les 5 min, écart maximal ~5 min + temps de réveil (~1 min). |
+| GitHub Actions (workflow planifié) | Un cron GitHub appelle `/api/gateway/status` (réveil) vers 18 h Lubumbashi | Gratuit pour un dépôt public, mais les planifications GitHub peuvent dériver de plusieurs minutes et sont parfois retardées/supprimées en cas d'inactivité du dépôt ; utile en complément, pas comme seule garantie. |
+| MacroDroid sur le téléphone Android | Le téléphone (déjà requis pour les SMS Mobile Money) déclenche un appel HTTP vers `/api/gateway/status` à 18 h | Gratuit, mais dépend du téléphone (batterie, réseau, économies d'énergie Android) ; complément raisonnable. |
+| Render Cron Job séparé | Petit job Render planifié qui appelle le service à 18 h | **Payant** (minimum ~1 $/mois par Cron Job, facturé à la minute) : inutile ici, le rattrapage suffit. |
+| Render Starter / service toujours actif | Le processus ne dort jamais, le tick de 30 s suffit | ~7 $/mois : fiable mais payant ; seulement si un envoi à la minute près devient indispensable. |
+
+Recommandation : rester sur **Render Free + rattrapage + un ping externe
+gratuit toutes les ~5 minutes** vers `/api/gateway/status`. Aucun nouveau
+secret n'est requis : la route de santé est publique et ne renvoie que des
+indicateurs non sensibles, et le rattrapage n'envoie le rapport qu'une
+seule fois grâce au bail SQL.
+
 ## 6. Tests
 
 ```bash
@@ -166,8 +209,9 @@ création de commande idempotente (persist-first), rejet des SMS non probants
 par le webhook MacroDroid, confirmation unique sous concurrence, accès PDF +
 verrouillage OTP + usage unique, surplus/remboursements/annulations
 concurrentes, rapport quotidien (bail atomique anti-doublon), migration JSON
-idempotente, TLS Neon strict, clé OTP obligatoire en production, et
-connectivité/migrations.
+idempotente, TLS Neon strict, clé OTP obligatoire en production,
+connectivité/migrations, et rattrapage du rapport quotidien après mise en
+veille (politique d'échéance, envoi au réveil, aucun doublon).
 
 ## 7. Coûts indicatifs (vérifiés en décembre 2026)
 

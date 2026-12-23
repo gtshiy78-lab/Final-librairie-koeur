@@ -7,6 +7,11 @@ import { createApp } from '../server.ts';
 import { buildPoolConfig, db, pool, verifyDatabaseConnection, verifyRequiredTablesExist } from '../src/db/index.ts';
 import { dailyReports, orders, refundRequests } from '../src/db/schema.ts';
 import { generateAndSendDailyReport } from '../server/dailyReport.ts';
+import {
+  ensureDailyReportCaughtUp,
+  isDailyReportDue,
+  previousLubumbashiDateKey,
+} from '../server/dailyReport.ts';
 import { migrateJsonData } from '../server/migrateJsonToPg.ts';
 import { runSqlMigrations } from '../server/migrateSql.ts';
 import {
@@ -23,11 +28,12 @@ const migUser = `test_${runId}_migUser`;
 const migOrderId = `LK-MIG-${runId.toUpperCase()}`;
 const testDateKey = '2099-12-31';
 const testDateKeyRetry = '2099-12-30';
+const testDateKeyCatchUp = '2099-12-29';
 
 const trackedUserIds = [userA, userB, migUser];
 const trackedOrderIds: string[] = [migOrderId];
 const trackedTxRefs: string[] = [];
-const trackedDateKeys = [testDateKey, testDateKeyRetry];
+const trackedDateKeys = [testDateKey, testDateKeyRetry, testDateKeyCatchUp];
 
 let passed = 0;
 let failed = 0;
@@ -781,6 +787,49 @@ async function run() {
         // Least-privilege runtime role in Cloud SQL should refuse DDL with a clear French message
         await assert.rejects(() => runSqlMigrations(pool), /Permissions insuffisantes/);
       }
+    });
+
+    await test('14. Daily report catch-up after suspension: due policy, send at wake-up, no duplicate on re-run', async () => {
+      // --- Pure due-policy (no DB) ---
+      assert.equal(previousLubumbashiDateKey('2026-01-01'), '2025-12-31');
+      assert.equal(previousLubumbashiDateKey('2026-03-01'), '2026-02-28');
+      const parts = (dateKey: string, hour: number, minute = 0) => ({ dateKey, hour, minute });
+      // Today: due from 18:00 onwards, all evening (not only 18:00 sharp)
+      assert.equal(isDailyReportDue('2026-06-15', parts('2026-06-15', 17, 59)), false);
+      assert.equal(isDailyReportDue('2026-06-15', parts('2026-06-15', 18, 0)), true);
+      assert.equal(isDailyReportDue('2026-06-15', parts('2026-06-15', 23, 45)), true);
+      // Yesterday: catch-up window until 06:00 next day only
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 2, 0)), true);
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 5, 59)), true);
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 6, 0)), false);
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 18, 0)), false);
+      // Older dates are never auto-dispatched
+      assert.equal(isDailyReportDue('2026-06-10', parts('2026-06-15', 2, 0)), false);
+
+      // --- End-to-end: instance wakes at 02:00 Lubumbashi, yesterday's report
+      // was missed at 18:00 because the process was suspended (Render Free).
+      // 2099-12-30T00:00:00Z = 02:00 on 2099-12-30 in Africa/Lubumbashi (UTC+2, no DST),
+      // so yesterday (2099-12-29, testDateKeyCatchUp) is inside the catch-up window.
+      macroDroidDailyReportCalls = 0;
+      failDailyReportWebhook = false;
+      const wake = new Date('2099-12-30T00:00:00.000Z');
+      const first = await ensureDailyReportCaughtUp(wake);
+      assert(first.checked.includes(testDateKeyCatchUp), 'catch-up must check yesterday first');
+      assert(first.dispatched.includes(testDateKeyCatchUp), 'missed report must be sent at wake-up');
+      assert.equal(macroDroidDailyReportCalls, 1, 'exactly one MacroDroid dispatch at wake-up');
+
+      // Re-running the catch-up (next tick / health ping) must not duplicate
+      const second = await ensureDailyReportCaughtUp(wake);
+      assert.equal(macroDroidDailyReportCalls, 1, 'no duplicate dispatch on repeated catch-up');
+      assert(!second.dispatched.includes(testDateKeyCatchUp));
+
+      const [row] = await db
+        .select()
+        .from(dailyReports)
+        .where(eq(dailyReports.dateKey, testDateKeyCatchUp))
+        .limit(1);
+      assert.equal(row.smsDispatchStatus, 'sent');
+      assert.equal(row.dispatchAttempts, 1);
     });
   } finally {
     globalThis.fetch = origFetch;

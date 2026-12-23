@@ -7,3 +7,9 @@ dist-server
 !.env.example
 *.log
 coverage
+# Données privées : seul private/books/ (PDF du catalogue) entre dans le
+# contexte Docker. private/data/ (ancien store.json), les sauvegardes et
+# tout autre fichier sous private/ restent hors de l'image de production.
+private/*
+!private/books/
+!private/books/**

@@ -18,6 +18,7 @@ import {
   formatDailyReportSms,
   generateAndSendDailyReport,
   getLubumbashiDateParts,
+  runDailyReportCatchUp,
   startDailyReportScheduler,
   stopDailyReportScheduler,
 } from './server/dailyReport.ts';
@@ -598,6 +599,11 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   app.get('/api/gateway/status', (_req: Request, res: Response) => {
     const cfg = getMacroDroidConfig();
     const lub = getLubumbashiDateParts();
+    // External keep-alive monitors ping this public endpoint; on hosts that
+    // suspend idle instances (Render Free) the request itself wakes the
+    // process, so trigger the daily-report catch-up in the background.
+    // Fire-and-forget: the health response must stay fast and unchanged.
+    void runDailyReportCatchUp();
     res.json({
       macroDroidConfigured: cfg.webhookConfigured,
       macroDroidUrlInvalid: cfg.webhookInvalid,

@@ -373,20 +373,122 @@ export async function generateAndSendDailyReport(
 }
 
 let schedulerHandle: ReturnType<typeof setInterval> | null = null;
+let catchUpInFlight: Promise<void> | null = null;
+
+/**
+ * Previous Lubumbashi calendar date (YYYY-MM-DD) for a given dateKey.
+ * Pure date arithmetic on the key itself (no timezone drift).
+ */
+export function previousLubumbashiDateKey(dateKey: string): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const prev = new Date(Date.UTC(y, m - 1, d));
+  prev.setUTCDate(prev.getUTCDate() - 1);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${prev.getUTCFullYear()}-${pad(prev.getUTCMonth() + 1)}-${pad(prev.getUTCDate())}`;
+}
+
+/**
+ * Decides whether the daily report for `dateKey` is due at `nowParts`:
+ * - today: from 18:00 Lubumbashi onwards (the whole evening, not just 18:00 sharp);
+ * - yesterday: catch-up window until 06:00 the next day, so a report missed
+ *   while the instance was suspended is still sent at the next wake-up, but
+ *   never days late by accident.
+ * Exported pure helper so the catch-up policy is unit-testable.
+ */
+export function isDailyReportDue(
+  dateKey: string,
+  nowParts: ReturnType<typeof getLubumbashiDateParts>
+): boolean {
+  if (dateKey === nowParts.dateKey) {
+    return nowParts.hour >= 18;
+  }
+  if (dateKey === previousLubumbashiDateKey(nowParts.dateKey)) {
+    return nowParts.hour < 6;
+  }
+  return false;
+}
+
+/**
+ * Ensures the daily report has been dispatched for every due date (today
+ * from 18:00, yesterday until 06:00). A light pre-check skips dates already
+ * sent or currently being sent by another instance; the atomic SQL lease in
+ * generateAndSendDailyReport remains the final exactly-once guarantee, so
+ * repeated or concurrent calls never produce duplicates.
+ */
+export async function ensureDailyReportCaughtUp(
+  now: Date = new Date()
+): Promise<{ checked: string[]; dispatched: string[] }> {
+  const parts = getLubumbashiDateParts(now);
+  const candidates = [parts.dateKey, previousLubumbashiDateKey(parts.dateKey)];
+  const checked: string[] = [];
+  const dispatched: string[] = [];
+  const nowMs = now.getTime();
+
+  for (const dateKey of candidates) {
+    if (!isDailyReportDue(dateKey, parts)) continue;
+    checked.push(dateKey);
+
+    const [existing] = await db
+      .select({
+        status: dailyReports.smsDispatchStatus,
+        lockedUntil: dailyReports.dispatchLockedUntilMs,
+      })
+      .from(dailyReports)
+      .where(eq(dailyReports.dateKey, dateKey))
+      .limit(1);
+    if (existing?.status === 'sent') continue;
+    if (existing?.status === 'sending' && (existing.lockedUntil ?? 0) > nowMs) continue;
+
+    const result = await generateAndSendDailyReport(dateKey, false);
+    if (result.smsDispatchStatus === 'sent') dispatched.push(dateKey);
+  }
+
+  return { checked, dispatched };
+}
+
+/**
+ * Runs the catch-up check at most once concurrently; concurrent callers
+ * (startup, interval tick, health-check ping) share the same in-flight run.
+ */
+export function runDailyReportCatchUp(): Promise<void> {
+  if (catchUpInFlight) return catchUpInFlight;
+  catchUpInFlight = ensureDailyReportCaughtUp()
+    .then((res) => {
+      if (res.dispatched.length > 0) {
+        console.log(
+          `[daily-report] Rattrapage effectué, rapport(s) envoyé(s) : ${res.dispatched.join(', ')}`
+        );
+      }
+    })
+    .catch((err) => {
+      console.error('Daily report catch-up error:', (err as Error).message);
+    })
+    .finally(() => {
+      catchUpInFlight = null;
+    });
+  return catchUpInFlight;
+}
 
 /**
  * Starts the 18:00 Africa/Lubumbashi daily report scheduler.
- * Idempotent across restarts and multiple instances via atomic SQL lease reservation.
+ *
+ * Reliability model: a bare setInterval checking "18:00 sharp" cannot be
+ * trusted on hosts that suspend idle instances (Render Free spins down
+ * after ~15 min without inbound traffic) — the process does not exist at
+ * 18:00, so the report would be silently missed. Instead, every run
+ * performs a PostgreSQL-backed catch-up check:
+ * - immediately at startup (covers a cold wake after 18:00),
+ * - then every 30 s while the process is alive (covers 18:00 sharp and
+ *   any later moment the same evening),
+ * - and on demand via runDailyReportCatchUp() (e.g. the public health
+ *   endpoint pinged by an external monitor, which also wakes the instance).
+ * The atomic SQL lease guarantees exactly-once dispatch per dateKey.
  */
 export function startDailyReportScheduler(): void {
   if (schedulerHandle) return;
+  void runDailyReportCatchUp();
   schedulerHandle = setInterval(() => {
-    const { dateKey, hour, minute } = getLubumbashiDateParts();
-    if (hour === 18 && minute === 0) {
-      void generateAndSendDailyReport(dateKey, false).catch((err) => {
-        console.error('Daily report scheduler error:', (err as Error).message);
-      });
-    }
+    void runDailyReportCatchUp();
   }, 30_000);
 }
 
