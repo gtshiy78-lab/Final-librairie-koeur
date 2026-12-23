@@ -389,3 +389,10 @@ export function startDailyReportScheduler(): void {
     }
   }, 30_000);
 }
+
+export function stopDailyReportScheduler(): void {
+  if (schedulerHandle) {
+    clearInterval(schedulerHandle);
+    schedulerHandle = null;
+  }
+}

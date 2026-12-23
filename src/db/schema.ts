@@ -330,3 +330,45 @@ export const anomalies = pgTable('anomalies', {
   message: text('message').notNull(),
   createdAtIso: text('created_at_iso').notNull(),
 });
+
+export interface BookChapterJson {
+  number: number;
+  title: string;
+  page: number;
+}
+
+/**
+ * Canonical book catalog stored in PostgreSQL.
+ * `privateFileName` is server-only (PDF on disk under private/books/) and is
+ * NEVER exposed through the public catalog API. Rows are seeded idempotently
+ * from server/catalog.ts (CANONICAL_BOOKS) at startup when the table is empty.
+ */
+export const books = pgTable(
+  'books',
+  {
+    id: text('id').primaryKey(),
+    title: text('title').notNull(),
+    originalTitle: text('original_title').notNull().default(''),
+    author: text('author').notNull().default(''),
+    publisher: text('publisher').notNull().default(''),
+    firstPublishedYear: integer('first_published_year').notNull().default(0),
+    printingInfo: text('printing_info').notNull().default(''),
+    translator: text('translator').notNull().default(''),
+    isbn: text('isbn').notNull().default(''),
+    pageCount: integer('page_count').notNull().default(0),
+    priceFc: integer('price_fc').notNull(),
+    category: text('category').notNull().default(''),
+    coverUrl: text('cover_url').notNull().default(''),
+    bibleVersionNote: text('bible_version_note').notNull().default(''),
+    description: text('description').notNull().default(''),
+    chaptersJson: jsonb('chapters_json').$type<BookChapterJson[]>().notNull().default([]),
+    privateFileName: text('private_file_name').notNull(),
+    isActive: boolean('is_active').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('books_price_pos_chk', sql`${table.priceFc} > 0`),
+    check('books_pages_nonneg_chk', sql`${table.pageCount} >= 0`),
+  ]
+);

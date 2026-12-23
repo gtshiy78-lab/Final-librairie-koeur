@@ -9,8 +9,9 @@ import {
   BENEFICIARY_NAME,
   BENEFICIARY_NUMBER,
   PAYMENT_WINDOW_MINUTES,
-  PUBLIC_BOOKS,
-  findCanonicalBook,
+  findBookByIdFromDb,
+  listPublicBooksFromDb,
+  seedBooksCatalogIfEmpty,
 } from './server/catalog.ts';
 import {
   buildDailyReport,
@@ -18,6 +19,7 @@ import {
   generateAndSendDailyReport,
   getLubumbashiDateParts,
   startDailyReportScheduler,
+  stopDailyReportScheduler,
 } from './server/dailyReport.ts';
 import {
   constantTimeEqual,
@@ -50,7 +52,7 @@ import {
   verifyOtpAtomic,
 } from './server/store.ts';
 import type { ServerOrder } from './server/types.ts';
-import { verifyDatabaseConnection, verifyRequiredTablesExist } from './src/db/index.ts';
+import { pool, verifyDatabaseConnection, verifyRequiredTablesExist } from './src/db/index.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 
 dotenv.config();
@@ -58,7 +60,19 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PRIVATE_BOOKS_DIR = path.resolve(__dirname, 'private', 'books');
+// When running from source (tsx), __dirname is the project root.
+// When running the compiled bundle (dist-server/server.mjs), __dirname is
+// dist-server/, so resolve the project root one level up when needed.
+function detectProjectRoot(): string {
+  const markers = ['package.json', path.join('private', 'books')];
+  const isRoot = (dir: string) => markers.every((m) => fs.existsSync(path.join(dir, m)));
+  if (isRoot(__dirname)) return __dirname;
+  const parent = path.resolve(__dirname, '..');
+  return isRoot(parent) ? parent : __dirname;
+}
+
+const PROJECT_ROOT = detectProjectRoot();
+const PRIVATE_BOOKS_DIR = path.resolve(PROJECT_ROOT, 'private', 'books');
 const PORT = Number(process.env.PORT || 3000);
 const MAX_OTP_ATTEMPTS = 5;
 const OTP_LOCKOUT_MS = 15 * 60 * 1000;
@@ -572,9 +586,13 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   }
 
   // 1. Public canonical catalog (never exposes private file paths)
-  app.get('/api/catalog', (_req: Request, res: Response) => {
-    res.json({ books: PUBLIC_BOOKS });
-  });
+  app.get(
+    '/api/catalog',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const books = await listPublicBooksFromDb();
+      res.json({ books });
+    })
+  );
 
   // 2. Gateway status (never exposes secrets or DB credentials)
   app.get('/api/gateway/status', (_req: Request, res: Response) => {
@@ -657,9 +675,11 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     }
 
     const uniqueBookIds = Array.from(new Set(bookIds.filter((id): id is string => isValidSafeId(id))));
-    const selectedBooks = uniqueBookIds
-      .map((id) => findCanonicalBook(id))
-      .filter((b): b is NonNullable<typeof b> => Boolean(b));
+    // Authoritative price/title resolution from PostgreSQL (bundled fallback).
+    const resolvedBooks = await Promise.all(uniqueBookIds.map((id) => findBookByIdFromDb(id)));
+    const selectedBooks = resolvedBooks.filter(
+      (b): b is NonNullable<typeof b> => Boolean(b)
+    );
 
     if (selectedBooks.length === 0 || selectedBooks.length !== uniqueBookIds.length) {
       res.status(400).json({ error: 'Un ou plusieurs livres sélectionnés sont invalides.' });
@@ -1010,7 +1030,7 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
         return;
       }
 
-      const book = findCanonicalBook(bookId);
+      const book = await findBookByIdFromDb(bookId);
       if (!book) {
         res.status(404).json({ error: 'Livre introuvable.' });
         return;
@@ -1201,11 +1221,18 @@ async function startServer() {
   await verifyDatabaseConnection();
   await verifyRequiredTablesExist();
 
+  // 2b. Seed the books catalog from the bundled constants if the table is empty
+  // (idempotent, never overwrites existing PostgreSQL rows).
+  const seededBooks = await seedBooksCatalogIfEmpty();
+  if (seededBooks > 0) {
+    console.log(`[catalog] ${seededBooks} livre(s) semé(s) dans la table books depuis le catalogue intégré.`);
+  }
+
   const app = createApp();
   startDailyReportScheduler();
 
   if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(PROJECT_ROOT, 'dist');
     app.use(express.static(distDir));
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
@@ -1222,9 +1249,30 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Librairie Kœur server listening on http://localhost:${PORT}`);
   });
+
+  // Graceful shutdown: stop accepting requests, then close the PostgreSQL pool
+  // so no connection leaks on redeploy/restart (Neon pooler friendly).
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] Signal ${signal} reçu, arrêt propre en cours...`);
+    stopDailyReportScheduler();
+    server.close(async () => {
+      try {
+        await pool.end();
+      } catch (err) {
+        console.error('[shutdown] Erreur lors de la fermeture du pool PostgreSQL :', err);
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
