@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import dotenv from 'dotenv';
-import express, { type NextFunction, type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
   BENEFICIARY_NAME,
@@ -11,35 +11,45 @@ import {
   PAYMENT_WINDOW_MINUTES,
   PUBLIC_BOOKS,
   findCanonicalBook,
-} from './server/catalog';
+} from './server/catalog.ts';
 import {
   buildDailyReport,
   formatDailyReportSms,
   generateAndSendDailyReport,
   getLubumbashiDateParts,
   startDailyReportScheduler,
-} from './server/dailyReport';
+} from './server/dailyReport.ts';
 import {
   constantTimeEqual,
   dispatchMacroDroidEvent,
   getMacroDroidConfig,
-} from './server/macrodroid';
+} from './server/macrodroid.ts';
 import {
   detectRdcOperator,
-  isValidOperatorId,
-  isValidRdcPhone,
-  maskPhoneForLog,
   normalizeRdcPhone,
-} from './server/operators';
+  validateOperatorSelection,
+} from './server/operators.ts';
 import {
+  cancelOrderAtomic,
+  chooseSurplusAtomic,
+  completeRefundAtomic,
+  confirmPaymentAtomic,
+  createOrderAtomic,
   decryptOtpForRetry,
-  encryptOtpForRetry,
-  generateSixDigitOtp,
-  hashOtpCode,
-  serverStore,
-  verifyOtpHash,
-} from './server/store';
-import type { MobileMoneyOperatorId, ServerOrder } from './server/types';
+  getManualReviewItems,
+  getOrderById,
+  getUserOverviewData,
+  isBookAuthorizedForUser,
+  parseStrictNonNegativeIntFc,
+  parseStrictPositiveIntFc,
+  recordManualReviewAndAnomaly,
+  sweepExpiredOrders,
+  updateOrderGatewayStatus,
+  updateOrderSmsStatus,
+  verifyOtpAtomic,
+} from './server/store.ts';
+import type { ServerOrder } from './server/types.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 
 dotenv.config();
 
@@ -50,17 +60,7 @@ const PRIVATE_BOOKS_DIR = path.resolve(__dirname, 'private', 'books');
 const PORT = Number(process.env.PORT || 3000);
 const MAX_OTP_ATTEMPTS = 5;
 const OTP_LOCKOUT_MS = 15 * 60 * 1000;
-
-interface FirebaseAppletConfig {
-  projectId: string;
-  apiKey: string;
-  firestoreDatabaseId: string;
-}
-
-const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
-const firebaseConfig: FirebaseAppletConfig = JSON.parse(
-  fs.readFileSync(firebaseConfigPath, 'utf-8')
-);
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 interface AuthenticatedUser {
   uid: string;
@@ -69,6 +69,12 @@ interface AuthenticatedUser {
 }
 
 export type TokenVerifier = (idToken: string) => Promise<AuthenticatedUser | null>;
+export type ClassifiedSmsType =
+  | 'credit_received'
+  | 'payment_request'
+  | 'debit'
+  | 'transfer_sent'
+  | 'ambiguous';
 
 function isValidSafeId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
@@ -81,27 +87,22 @@ function extractBearerToken(req: Request): string | null {
   return token.length > 10 ? token : null;
 }
 
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+): RequestHandler {
+  return (req, res, next) => {
+    void fn(req, res, next).catch(next);
+  };
+}
+
 async function defaultVerifyFirebaseIdToken(idToken: string): Promise<AuthenticatedUser | null> {
   try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-        signal: AbortSignal.timeout(5000),
-      }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      users?: { localId?: string; email?: string; emailVerified?: boolean }[];
-    };
-    const user = data.users?.[0];
-    if (!user?.localId || !isValidSafeId(user.localId)) return null;
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!decoded.uid || !isValidSafeId(decoded.uid)) return null;
     return {
-      uid: user.localId,
-      email: user.email,
-      emailVerified: Boolean(user.emailVerified),
+      uid: decoded.uid,
+      email: decoded.email,
+      emailVerified: Boolean(decoded.email_verified),
     };
   } catch {
     return null;
@@ -109,7 +110,7 @@ async function defaultVerifyFirebaseIdToken(idToken: string): Promise<Authentica
 }
 
 function sanitizeOrderForClient(order: ServerOrder) {
-  // STRICTLY omit otpHash, otpSalt, encryptedOtpForRetry, internal keys
+  // STRICTLY omit otpHash, otpSalt, encryptedOtpForRetry, idempotencyKey, userEmail
   const {
     otpHash: _h,
     otpSalt: _s,
@@ -123,16 +124,6 @@ function sanitizeOrderForClient(order: ServerOrder) {
     hasOtpGenerated: Boolean(_h),
     locked: safe.status === 'pending_payment',
   };
-}
-
-function generateOrderId(): string {
-  const stamp = Date.now().toString(36).toUpperCase().slice(-5);
-  const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
-  return `LK-${stamp}${rand}`;
-}
-
-function generateShortId(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
 function isAuthorizedAdmin(req: Request, user: AuthenticatedUser | null): boolean {
@@ -156,62 +147,348 @@ function isAuthorizedAdmin(req: Request, user: AuthenticatedUser | null): boolea
   return false;
 }
 
-function isInboundPaymentSms(body: Record<string, unknown>): { valid: boolean; reason?: string } {
-  const direction = String(body.smsDirection || '').toLowerCase();
-  const messageType = String(body.messageType || '').toLowerCase();
-  const isPaymentConfirmation = body.isPaymentConfirmation;
-
-  if (direction && direction !== 'inbound') {
-    return { valid: false, reason: `SMS non entrant refusé (direction: ${direction}).` };
-  }
-  if (
-    messageType === 'payment_request' ||
-    messageType === 'outbound' ||
-    messageType === 'send_notification' ||
-    messageType === 'debit'
-  ) {
-    return {
-      valid: false,
-      reason: `Type de message non probant refusé (${messageType}).`,
-    };
-  }
-  if (isPaymentConfirmation === false) {
-    return { valid: false, reason: 'Confirmation explicitement marquée non probante.' };
-  }
-
-  // Require explicit inbound credit confirmation semantics
-  const explicitlyInboundCredit =
-    direction === 'inbound' &&
-    (messageType === 'credit_received' || messageType === 'payment_received' || isPaymentConfirmation === true);
-
-  if (!explicitlyInboundCredit) {
-    return {
-      valid: false,
-      reason: 'Classification SMS insuffisante ou ambiguë (smsDirection="inbound" et messageType="credit_received" requis).',
-    };
-  }
-
-  // Secondary check on raw SMS text to block payment requests if passed
-  const smsText = typeof body.smsText === 'string' ? body.smsText.toLowerCase() : '';
-  if (smsText) {
-    const suspiciousOutboundPhrases = [
-      'entrez votre pin',
-      'enter your pin',
-      'demande de paiement',
-      'payment request',
-      'confirmez le paiement',
-      'vous avez envoye',
-      'vous avez envoyé',
-    ];
-    if (suspiciousOutboundPhrases.some((phrase) => smsText.includes(phrase))) {
-      return {
-        valid: false,
-        reason: 'Le contenu du SMS ressemble à une demande de paiement ou un SMS sortant.',
-      };
+/**
+ * Checks whether the expected integer FC amount appears coherently in the raw SMS text
+ * (allowing space/dot/comma thousand separators and optional .00 / ,00 decimals).
+ */
+function rawSmsContainsAmount(rawSmsText: string, amountFc: number): boolean {
+  // Match numeric tokens in the SMS body (e.g. "1 000", "1,000", "1.000", "1000.00", "1000")
+  const tokens = rawSmsText.match(/\d[\d\s.,]*/g) || [];
+  for (const rawToken of tokens) {
+    let cleaned = rawToken.trim().replace(/\s+/g, '');
+    // Strip trailing decimal zeros (.00 or ,00)
+    cleaned = cleaned.replace(/[.,]00$/, '');
+    // Strip remaining thousand separators
+    const digitsOnly = cleaned.replace(/[.,]/g, '');
+    if (digitsOnly && /^\d+$/.test(digitsOnly)) {
+      const value = Number(digitsOnly);
+      if (Number.isSafeInteger(value) && value === amountFc) {
+        return true;
+      }
     }
   }
+  return false;
+}
 
-  return { valid: true };
+export interface InboundSmsValidationResult {
+  valid: boolean;
+  classifiedType: ClassifiedSmsType;
+  smsDirection: string;
+  smsSender: string;
+  rawSmsText: string;
+  receivedAtIso: string;
+  reason?: string;
+}
+
+/**
+ * Strictly classifies and validates an incoming MacroDroid payment webhook SMS.
+ * NEVER treats `isPaymentConfirmation: true` alone as sufficient proof.
+ * Requires coherent inbound metadata, sender, original SMS text, timestamp, and matching amount.
+ * Note: MacroDroid SMS forwarding cannot perform direct operator API verification.
+ */
+export function classifyAndValidateInboundSms(
+  body: Record<string, unknown>,
+  normalizedPayerPhone: string,
+  amountReceivedFc: number
+): InboundSmsValidationResult {
+  const direction = typeof body.smsDirection === 'string' ? body.smsDirection.trim().toLowerCase() : '';
+  const declaredType = typeof body.messageType === 'string' ? body.messageType.trim().toLowerCase() : '';
+  const smsSender = typeof body.smsSender === 'string' ? body.smsSender.trim() : '';
+  const rawSmsText =
+    typeof body.rawSmsText === 'string'
+      ? body.rawSmsText.trim()
+      : typeof body.smsText === 'string'
+        ? body.smsText.trim()
+        : '';
+  const receivedAtRaw =
+    typeof body.receivedAtIso === 'string'
+      ? body.receivedAtIso.trim()
+      : typeof body.confirmedAt === 'string'
+        ? body.confirmedAt.trim()
+        : '';
+
+  const fallbackIso =
+    receivedAtRaw && !Number.isNaN(Date.parse(receivedAtRaw))
+      ? new Date(receivedAtRaw).toISOString()
+      : new Date().toISOString();
+
+  // 1. Validate direction strictly
+  if (direction !== 'inbound') {
+    const inferred: ClassifiedSmsType =
+      direction === 'outbound' ? 'transfer_sent' : 'ambiguous';
+    return {
+      valid: false,
+      classifiedType: inferred,
+      smsDirection: direction || 'missing',
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: `Sens réel du SMS non entrant ou absent (smsDirection="${direction || 'absent'}").`,
+    };
+  }
+
+  // 2. Validate sender (required, not equal to client payerPhone)
+  if (!smsSender || smsSender.length < 2 || smsSender.length > 64) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Expéditeur SMS (smsSender) manquant ou invalide.',
+    };
+  }
+  const normalizedSenderPhone = normalizeRdcPhone(smsSender);
+  if (normalizedSenderPhone && normalizedSenderPhone === normalizedPayerPhone) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Expéditeur SMS identique au numéro du client (risque d’usurpation).',
+    };
+  }
+
+  // 3. Validate reception timestamp (required, parseable, not far in future)
+  if (!receivedAtRaw || Number.isNaN(Date.parse(receivedAtRaw))) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Date et heure de réception (receivedAtIso) manquantes ou invalides.',
+    };
+  }
+  const receivedAtMs = Date.parse(receivedAtRaw);
+  if (receivedAtMs > Date.now() + MAX_FUTURE_SKEW_MS) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Date de réception incohérente (trop éloignée dans le futur).',
+    };
+  }
+
+  // 4. Reject explicitly non-credit declared types
+  if (declaredType === 'payment_request' || declaredType === 'request') {
+    return {
+      valid: false,
+      classifiedType: 'payment_request',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Demande de paiement détectée — non probante.',
+    };
+  }
+  if (declaredType === 'debit' || declaredType === 'withdrawal') {
+    return {
+      valid: false,
+      classifiedType: 'debit',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'SMS de débit détecté — non probant.',
+    };
+  }
+  if (declaredType === 'transfer_sent' || declaredType === 'outbound' || declaredType === 'send_notification') {
+    return {
+      valid: false,
+      classifiedType: 'transfer_sent',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Transfert envoyé / sortant détecté — non probant.',
+    };
+  }
+  if (body.isPaymentConfirmation === false) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Confirmation explicitement marquée non probante.',
+    };
+  }
+
+  // 5. Require original SMS body (NEVER rely solely on isPaymentConfirmation: true)
+  if (!rawSmsText || rawSmsText.length < 10 || rawSmsText.length > 1000) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Contenu original du SMS (rawSmsText) absent ou insuffisant pour vérification.',
+    };
+  }
+
+  const lower = rawSmsText.toLowerCase();
+
+  // 6. Classify text against request / debit / outbound / failure phrases
+  const paymentRequestPhrases = [
+    'entrez votre pin',
+    'enter your pin',
+    'demande de paiement',
+    'payment request',
+    'confirmez le paiement',
+    'confirm payment',
+    'veuillez confirmer',
+    'autoriser le paiement',
+    'composez *',
+  ];
+  if (paymentRequestPhrases.some((p) => lower.includes(p))) {
+    return {
+      valid: false,
+      classifiedType: 'payment_request',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Le texte du SMS correspond à une demande de paiement.',
+    };
+  }
+
+  const transferSentPhrases = [
+    'vous avez envoye',
+    'vous avez envoyé',
+    'transfert effectue vers',
+    'transfert effectué vers',
+    'you have sent',
+    'you sent',
+    'sent to',
+    'envoyé à',
+    'envoye a',
+  ];
+  if (transferSentPhrases.some((p) => lower.includes(p))) {
+    return {
+      valid: false,
+      classifiedType: 'transfer_sent',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Le texte du SMS correspond à un transfert envoyé (sortant).',
+    };
+  }
+
+  const debitPhrases = [
+    'debite',
+    'débité',
+    'debited',
+    'retrait',
+    'withdrawn',
+    'paiement effectue',
+    'paiement effectué',
+    'solde insuffisant',
+    'insufficient balance',
+    'echec',
+    'échec',
+    'failed',
+    'annule',
+    'annulé',
+    'cancelled',
+  ];
+  if (debitPhrases.some((p) => lower.includes(p))) {
+    return {
+      valid: false,
+      classifiedType: 'debit',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Le texte du SMS correspond à un débit, un retrait ou un échec de transaction.',
+    };
+  }
+
+  // 7. Require positive inbound credit-received semantics in the actual SMS text
+  const creditReceivedPhrases = [
+    'vous avez recu',
+    'vous avez reçu',
+    'recu',
+    'reçu',
+    'received',
+    'credite',
+    'crédité',
+    'credited',
+    'paiement recu',
+    'paiement reçu',
+    'vous a envoye',
+    'vous a envoyé',
+    'has sent you',
+    'depot',
+    'dépôt',
+  ];
+  if (!creditReceivedPhrases.some((p) => lower.includes(p))) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'Le contenu du SMS ne contient aucune confirmation explicite de crédit reçu.',
+    };
+  }
+
+  // 8. Verify messageType coherence (do not accept missing/unknown messageType just because isPaymentConfirmation=true)
+  if (declaredType && declaredType !== 'credit_received' && declaredType !== 'payment_received') {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: `Type de message déclaré incohérent ou ambigu (${declaredType}).`,
+    };
+  }
+  if (!declaredType) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: 'messageType="credit_received" requis (le champ isPaymentConfirmation seul est refusé).',
+    };
+  }
+
+  // 9. Coherence check: stated amountReceivedFc must appear in rawSmsText
+  if (!rawSmsContainsAmount(rawSmsText, amountReceivedFc)) {
+    return {
+      valid: false,
+      classifiedType: 'ambiguous',
+      smsDirection: direction,
+      smsSender,
+      rawSmsText,
+      receivedAtIso: fallbackIso,
+      reason: `Incohérence : le montant annoncé (${amountReceivedFc} FC) ne figure pas dans le SMS original.`,
+    };
+  }
+
+  return {
+    valid: true,
+    classifiedType: 'credit_received',
+    smsDirection: direction,
+    smsSender,
+    rawSmsText,
+    receivedAtIso: fallbackIso,
+  };
 }
 
 async function sendOrderCreatedToMacroDroid(order: ServerOrder) {
@@ -236,16 +513,7 @@ async function sendOrderCreatedToMacroDroid(order: ServerOrder) {
     `order-created-${order.orderId}`
   );
 
-  await serverStore.mutate((store) => {
-    const current = store.orders[order.orderId];
-    if (!current) return;
-    current.gatewayStatus = result.status;
-    current.gatewayAttempts += result.attempts;
-    current.gatewayLastAttemptAtIso = new Date().toISOString();
-    current.gatewayLastError = result.error;
-    current.updatedAtIso = new Date().toISOString();
-  });
-
+  await updateOrderGatewayStatus(order.orderId, result.status, result.attempts, result.error);
   return result;
 }
 
@@ -265,21 +533,10 @@ async function sendOtpSmsToMacroDroid(order: ServerOrder, plainOtp: string) {
     `otp-sms-${order.orderId}`
   );
 
-  await serverStore.mutate((store) => {
-    const current = store.orders[order.orderId];
-    if (!current) return;
-    current.smsDeliveryStatus =
-      result.status === 'sent' ? 'sent' : result.status === 'failed' ? 'failed' : 'not_configured';
-    current.smsAttempts += result.attempts;
-    current.smsLastAttemptAtIso = new Date().toISOString();
-    current.smsLastError = result.error;
-    if (result.status === 'sent') {
-      // Wipe encrypted retry copy immediately once MacroDroid confirms delivery
-      delete current.encryptedOtpForRetry;
-    }
-    current.updatedAtIso = new Date().toISOString();
-  });
+  const deliveryStatus =
+    result.status === 'sent' ? 'sent' : result.status === 'failed' ? 'failed' : 'not_configured';
 
+  await updateOrderSmsStatus(order.orderId, deliveryStatus, result.attempts, result.error);
   return result;
 }
 
@@ -317,7 +574,7 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     res.json({ books: PUBLIC_BOOKS });
   });
 
-  // 2. Gateway status (never exposes secrets)
+  // 2. Gateway status (never exposes secrets or DB credentials)
   app.get('/api/gateway/status', (_req: Request, res: Response) => {
     const cfg = getMacroDroidConfig();
     const lub = getLubumbashiDateParts();
@@ -345,69 +602,28 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     res.json({ phoneNumber: normalized, ...detectRdcOperator(normalized) });
   });
 
-  // 4. Authoritative authenticated user overview (orders, entitlements, credits, surplus, refunds, notifications)
-  app.get('/api/me/overview', async (req: Request, res: Response) => {
+  // 4. Authoritative authenticated user overview (PostgreSQL-backed)
+  app.get(
+    '/api/me/overview',
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+
+      await sweepExpiredOrders();
+      const overview = await getUserOverviewData(user.uid);
+      res.json({
+        ...overview,
+        orders: overview.orders.map(sanitizeOrderForClient),
+      });
+    })
+  );
+
+  // 5. Atomic, idempotent order creation (PostgreSQL transaction FIRST, MacroDroid SECOND)
+  const handleCreateOrder = asyncHandler(async (req: Request, res: Response) => {
     const user = await requireAuth(req, res);
     if (!user) return;
 
-    await serverStore.sweepExpiredOrders();
-
-    const overview = await serverStore.read((store) => {
-      const orders = Object.values(store.orders)
-        .filter((o) => o.userId === user.uid)
-        .sort((a, b) => b.createdAtMs - a.createdAtMs)
-        .slice(0, 50)
-        .map(sanitizeOrderForClient);
-
-      const entitlements = Object.values(store.entitlements).filter(
-        (e) => e.userId === user.uid && e.status === 'active'
-      );
-
-      const surplusRecords = Object.values(store.surplusRecords)
-        .filter((s) => s.userId === user.uid)
-        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
-
-      const refundRequests = Object.values(store.refundRequests)
-        .filter((r) => r.userId === user.uid)
-        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
-
-      const creditLedger = store.creditLedger
-        .filter((e) => e.userId === user.uid)
-        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
-        .slice(0, 50);
-
-      const creditBalanceFc = Math.max(
-        0,
-        store.creditLedger
-          .filter((e) => e.userId === user.uid)
-          .reduce((sum, e) => sum + e.amountFc, 0)
-      );
-
-      const notifications = store.notifications
-        .filter((n) => n.userId === user.uid)
-        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
-        .slice(0, 30);
-
-      return {
-        creditBalanceFc,
-        orders,
-        entitlements,
-        surplusRecords,
-        refundRequests,
-        creditLedger,
-        notifications,
-      };
-    });
-
-    res.json(overview);
-  });
-
-  // 5. Atomic, idempotent order creation (persists FIRST, dispatches MacroDroid SECOND)
-  async function handleCreateOrder(req: Request, res: Response) {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-
-    await serverStore.sweepExpiredOrders();
+    await sweepExpiredOrders();
 
     const {
       phoneNumber,
@@ -418,37 +634,17 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
       applyCreditFc: rawApplyCredit,
     } = req.body ?? {};
 
-    if (!isValidRdcPhone(phoneNumber)) {
-      res.status(400).json({ error: 'Numéro Mobile Money invalide (10 chiffres commençant par 0 requis).' });
-      return;
-    }
+    const operatorCheck = validateOperatorSelection(
+      String(phoneNumber ?? ''),
+      requestedOperator,
+      operatorConfirmedByUser
+    );
 
-    const detection = detectRdcOperator(phoneNumber);
-    let finalOperator: MobileMoneyOperatorId | null = null;
-    const confirmedByUser = Boolean(operatorConfirmedByUser);
-
-    if (isValidOperatorId(requestedOperator)) {
-      finalOperator = requestedOperator;
-    } else if (detection.detectedOperator && !detection.requiresConfirmation) {
-      finalOperator = detection.detectedOperator;
-    }
-
-    if (!finalOperator) {
+    if (!operatorCheck.ok) {
       res.status(400).json({
-        error: detection.note || 'Veuillez confirmer manuellement votre opérateur Mobile Money.',
-        requiresOperatorConfirmation: true,
-        alternatives: detection.alternatives,
-      });
-      return;
-    }
-
-    if (detection.requiresConfirmation && !confirmedByUser) {
-      res.status(400).json({
-        error:
-          detection.note ||
-          'Ce préfixe nécessite une confirmation manuelle de l’opérateur avant validation.',
-        requiresOperatorConfirmation: true,
-        alternatives: detection.alternatives,
+        error: operatorCheck.error,
+        requiresOperatorConfirmation: operatorCheck.requiresOperatorConfirmation,
+        alternatives: operatorCheck.alternatives,
       });
       return;
     }
@@ -468,126 +664,54 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
       return;
     }
 
+    // Strict financial validation on applyCreditFc
+    let requestedCreditFc = 0;
+    if (rawApplyCredit !== undefined && rawApplyCredit !== null && rawApplyCredit !== '') {
+      const creditCheck = parseStrictNonNegativeIntFc(rawApplyCredit);
+      if (!creditCheck.ok) {
+        res.status(400).json({ error: creditCheck.error });
+        return;
+      }
+      requestedCreditFc = creditCheck.value;
+    }
+
     const idempotencyKey =
       typeof rawIdemKey === 'string' && isValidSafeId(rawIdemKey)
         ? rawIdemKey
         : crypto
             .createHash('sha256')
-            .update(`${user.uid}:${phoneNumber}:${finalOperator}:${uniqueBookIds.sort().join(',')}:${Math.floor(Date.now() / 120_000)}`)
+            .update(
+              `${user.uid}:${phoneNumber}:${operatorCheck.operator}:${uniqueBookIds.sort().join(',')}:${Math.floor(Date.now() / 120_000)}`
+            )
             .digest('hex')
             .slice(0, 32);
 
-    const requestedCredit =
-      typeof rawApplyCredit === 'number' && Number.isFinite(rawApplyCredit) && rawApplyCredit > 0
-        ? Math.floor(rawApplyCredit)
-        : 0;
-
-    // Step 1: Atomic idempotent persistence BEFORE calling MacroDroid
-    const createdResult = await serverStore.mutate((store) => {
-      const idemSlot = `${user.uid}::${idempotencyKey}`;
-      const existingOrderId = store.idempotencyIndex[idemSlot];
-      if (existingOrderId && store.orders[existingOrderId]) {
-        return {
-          existed: true,
-          order: store.orders[existingOrderId],
-        };
-      }
-
-      // Compute canonical price strictly on server
-      const subtotalFc = selectedBooks.reduce((sum, b) => sum + b.priceFc, 0);
-      const currentCredit = serverStore.recomputeCreditBalance(store, user.uid);
-      const creditAppliedFc = Math.min(requestedCredit, currentCredit, subtotalFc);
-      const amountDueFc = subtotalFc - creditAppliedFc;
-
-      const nowMs = Date.now();
-      const expiresAtMs = nowMs + PAYMENT_WINDOW_MINUTES * 60 * 1000;
-      const nowIso = new Date(nowMs).toISOString();
-      const orderId = generateOrderId();
-
-      const paidFullyByCredit = amountDueFc === 0 && creditAppliedFc > 0;
-
-      const newOrder: ServerOrder = {
-        orderId,
-        idempotencyKey,
-        userId: user.uid,
-        userEmail: user.email,
-        phoneNumber,
-        operator: finalOperator!,
-        operatorConfirmedByUser: confirmedByUser || finalOperator !== detection.detectedOperator,
-        operatorConfidence: detection.confidence,
-        books: selectedBooks.map((b) => ({ id: b.id, title: b.title, priceFc: b.priceFc })),
-        bookIds: selectedBooks.map((b) => b.id),
-        quantity: selectedBooks.length,
-        subtotalFc,
-        creditAppliedFc,
-        amountDueFc,
-        totalAmountFc: amountDueFc,
-        beneficiaryName: BENEFICIARY_NAME,
-        beneficiaryNumber: BENEFICIARY_NUMBER,
-        status: paidFullyByCredit ? 'paid' : 'pending_payment',
-        gatewayStatus: paidFullyByCredit ? 'sent' : 'pending',
-        gatewayAttempts: 0,
-        createdAtIso: nowIso,
-        createdAtMs: nowMs,
-        expiresAtIso: new Date(expiresAtMs).toISOString(),
-        expiresAtMs,
-        updatedAtIso: nowIso,
-        amountReceivedFc: paidFullyByCredit ? 0 : undefined,
-        confirmedAtIso: paidFullyByCredit ? nowIso : undefined,
-        otpAttempts: 0,
-        otpUsed: paidFullyByCredit,
-        otpVerifiedAtIso: paidFullyByCredit ? nowIso : undefined,
-        smsDeliveryStatus: paidFullyByCredit ? 'not_generated' : 'not_generated',
-        smsAttempts: 0,
-      };
-
-      if (creditAppliedFc > 0) {
-        store.creditLedger.push({
-          entryId: generateShortId('LED'),
-          userId: user.uid,
-          type: 'credit_used',
-          amountFc: -creditAppliedFc,
-          orderId,
-          description: `Crédit client appliqué à la commande ${orderId}`,
-          createdAtIso: nowIso,
-        });
-        serverStore.recomputeCreditBalance(store, user.uid);
-      }
-
-      if (paidFullyByCredit) {
-        for (const b of selectedBooks) {
-          const entKey = `${user.uid}::${b.id}`;
-          store.entitlements[entKey] = {
-            key: entKey,
-            userId: user.uid,
-            bookId: b.id,
-            orderId,
-            status: 'active',
-            unlockedAtIso: nowIso,
-          };
-        }
-        store.notifications.push({
-          notificationId: generateShortId('NOT'),
-          userId: user.uid,
-          title: 'Commande réglée par crédit',
-          message: `Votre commande ${orderId} a été réglée via votre solde crédit (${creditAppliedFc} FC). Vos livres sont débloqués dans Mes livres.`,
-          isRead: false,
-          createdAtIso: nowIso,
-        });
-      }
-
-      store.orders[orderId] = newOrder;
-      store.idempotencyIndex[idemSlot] = orderId;
-      return { existed: false, order: newOrder };
+    // Step 1: Atomic PostgreSQL persistence BEFORE calling MacroDroid
+    const createdResult = await createOrderAtomic({
+      userId: user.uid,
+      userEmail: user.email,
+      idempotencyKey,
+      phoneNumber: String(phoneNumber),
+      operator: operatorCheck.operator,
+      operatorConfirmedByUser: operatorCheck.confirmedByUser,
+      operatorConfidence: operatorCheck.detection.confidence,
+      selectedBooks: selectedBooks.map((b) => ({ id: b.id, title: b.title, priceFc: b.priceFc })),
+      requestedCreditFc,
+      beneficiaryName: BENEFICIARY_NAME,
+      beneficiaryNumber: BENEFICIARY_NUMBER,
+      paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
     });
 
-    // Step 2: Dispatch MacroDroid event ONLY AFTER persistence succeeds (never on duplicate retry if already sent)
+    // Step 2: Dispatch MacroDroid event ONLY AFTER persistence succeeds
     let orderAfterDispatch = createdResult.order;
     let gatewayMessage = '';
 
-    if (orderAfterDispatch.status === 'pending_payment' && (!createdResult.existed || orderAfterDispatch.gatewayStatus === 'pending')) {
+    if (
+      orderAfterDispatch.status === 'pending_payment' &&
+      (!createdResult.existed || orderAfterDispatch.gatewayStatus === 'pending')
+    ) {
       const dispatch = await sendOrderCreatedToMacroDroid(orderAfterDispatch);
-      orderAfterDispatch = (await serverStore.read((s) => s.orders[orderAfterDispatch.orderId])) || orderAfterDispatch;
+      orderAfterDispatch = (await getOrderById(orderAfterDispatch.orderId)) || orderAfterDispatch;
       gatewayMessage =
         dispatch.status === 'sent'
           ? 'Commande enregistrée et transmise à la passerelle MacroDroid.'
@@ -610,658 +734,326 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
       operator: orderAfterDispatch.operator,
       message: gatewayMessage,
     });
-  }
+  });
 
   app.post('/api/orders', handleCreateOrder);
-  // Backward-compatible route pointing strictly to the safe persist-first order flow
   app.post('/api/macrodroid/order-created', handleCreateOrder);
 
   // 6. Retry MacroDroid order notification safely (no duplicate order created)
-  app.post('/api/orders/:orderId/retry-notification', async (req: Request, res: Response) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const orderId = req.params.orderId;
-    if (!isValidSafeId(orderId)) {
-      res.status(400).json({ error: 'Identifiant de commande invalide.' });
-      return;
-    }
+  app.post(
+    '/api/orders/:orderId/retry-notification',
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const orderId = req.params.orderId;
+      if (!isValidSafeId(orderId)) {
+        res.status(400).json({ error: 'Identifiant de commande invalide.' });
+        return;
+      }
 
-    await serverStore.sweepExpiredOrders();
-    const order = await serverStore.read((s) => s.orders[orderId]);
-    if (!order || order.userId !== user.uid) {
-      res.status(404).json({ error: 'Commande introuvable.' });
-      return;
-    }
-    if (order.status !== 'pending_payment') {
-      res.status(409).json({ error: `Notification impossible pour une commande au statut "${order.status}".` });
-      return;
-    }
-
-    const dispatch = await sendOrderCreatedToMacroDroid(order);
-    const updated = await serverStore.read((s) => s.orders[orderId]);
-    res.json({
-      gatewayStatus: dispatch.status,
-      error: dispatch.error,
-      order: updated ? sanitizeOrderForClient(updated) : undefined,
-    });
-  });
-
-  // 7. Cancel an active pending order
-  app.post('/api/orders/:orderId/cancel', async (req: Request, res: Response) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const orderId = req.params.orderId;
-    if (!isValidSafeId(orderId)) {
-      res.status(400).json({ error: 'Identifiant de commande invalide.' });
-      return;
-    }
-
-    const outcome = await serverStore.mutate((store) => {
-      const order = store.orders[orderId];
-      if (!order || order.userId !== user.uid) return { code: 404 as const, error: 'Commande introuvable.' };
+      await sweepExpiredOrders();
+      const order = await getOrderById(orderId);
+      if (!order || order.userId !== user.uid) {
+        res.status(404).json({ error: 'Commande introuvable.' });
+        return;
+      }
       if (order.status !== 'pending_payment') {
-        return { code: 409 as const, error: 'Seule une commande en attente peut être annulée.' };
-      }
-      const nowIso = new Date().toISOString();
-      order.status = 'cancelled';
-      order.updatedAtIso = nowIso;
-
-      // Restore any reserved credit applied to this cancelled order
-      if (order.creditAppliedFc > 0) {
-        store.creditLedger.push({
-          entryId: generateShortId('LED'),
-          userId: user.uid,
-          type: 'refund_rejected_restored',
-          amountFc: order.creditAppliedFc,
-          orderId: order.orderId,
-          description: `Crédit restauré suite à l’annulation de ${order.orderId}`,
-          createdAtIso: nowIso,
+        res.status(409).json({
+          error: `Notification impossible pour une commande au statut "${order.status}".`,
         });
-        serverStore.recomputeCreditBalance(store, user.uid);
+        return;
       }
 
-      return { code: 200 as const, order };
-    });
-
-    if (outcome.code !== 200) {
-      res.status(outcome.code).json({ error: outcome.error });
-      return;
-    }
-    res.json({ order: sanitizeOrderForClient(outcome.order) });
-  });
-
-  // 8. FULL MacroDroid inbound SMS payment confirmation handler (idempotent + manual review + hashed OTP)
-  app.post('/api/macrodroid/payment-confirmed', async (req: Request, res: Response) => {
-    const configuredSecret = (process.env.MACRODROID_SECRET || '').trim();
-    if (!configuredSecret) {
-      res.status(503).json({
-        error: "Passerelle de confirmation non configurée (MACRODROID_SECRET absent).",
+      const dispatch = await sendOrderCreatedToMacroDroid(order);
+      const updated = await getOrderById(orderId);
+      res.json({
+        gatewayStatus: dispatch.status,
+        error: dispatch.error,
+        order: updated ? sanitizeOrderForClient(updated) : undefined,
       });
-      return;
-    }
+    })
+  );
 
-    const providedSecret = String(req.headers['x-macrodroid-secret'] || '');
-    if (!providedSecret || !constantTimeEqual(providedSecret, configuredSecret)) {
-      res.status(401).json({ error: 'Signature webhook invalide.' });
-      return;
-    }
+  // 7. Cancel an active pending order atomically (restores credit at most once via idempotency_tag)
+  app.post(
+    '/api/orders/:orderId/cancel',
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const orderId = req.params.orderId;
+      if (!isValidSafeId(orderId)) {
+        res.status(400).json({ error: 'Identifiant de commande invalide.' });
+        return;
+      }
 
-    await serverStore.sweepExpiredOrders();
+      const outcome = await cancelOrderAtomic(user.uid, orderId);
+      if (outcome.code !== 200) {
+        res.status(outcome.code).json({ error: outcome.error });
+        return;
+      }
+      res.json({ order: sanitizeOrderForClient(outcome.order) });
+    })
+  );
 
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const normalizedPhone = normalizeRdcPhone(body.payerPhone ?? body.customerPhone);
-    const amountRaw = Number(body.amountReceivedFc);
-    const txRefRaw = typeof body.transactionRef === 'string' ? body.transactionRef.trim().toUpperCase() : '';
-    const requestedOrderId = typeof body.orderId === 'string' && isValidSafeId(body.orderId) ? body.orderId : undefined;
-    const receivedAtIso =
-      typeof body.receivedAtIso === 'string' && !Number.isNaN(Date.parse(body.receivedAtIso))
-        ? new Date(body.receivedAtIso).toISOString()
-        : typeof body.confirmedAt === 'string' && !Number.isNaN(Date.parse(body.confirmedAt))
-          ? new Date(body.confirmedAt).toISOString()
+  // 8. HARDENED MacroDroid inbound SMS payment confirmation handler (PostgreSQL atomic + manual review + hashed OTP)
+  app.post(
+    '/api/macrodroid/payment-confirmed',
+    asyncHandler(async (req: Request, res: Response) => {
+      const configuredSecret = (process.env.MACRODROID_SECRET || '').trim();
+      if (!configuredSecret) {
+        res.status(503).json({
+          error: 'Passerelle de confirmation non configurée (MACRODROID_SECRET absent).',
+        });
+        return;
+      }
+
+      const providedSecret = String(req.headers['x-macrodroid-secret'] || '');
+      if (!providedSecret || !constantTimeEqual(providedSecret, configuredSecret)) {
+        res.status(401).json({ error: 'Signature webhook invalide.' });
+        return;
+      }
+
+      await sweepExpiredOrders();
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const normalizedPhone = normalizeRdcPhone(body.payerPhone ?? body.customerPhone);
+      const amountCheck = parseStrictPositiveIntFc(body.amountReceivedFc);
+      const txRefRaw =
+        typeof body.transactionRef === 'string' ? body.transactionRef.trim().toUpperCase() : '';
+      const requestedOrderId =
+        typeof body.orderId === 'string' && isValidSafeId(body.orderId) ? body.orderId : undefined;
+      const fallbackReceivedIso =
+        typeof body.receivedAtIso === 'string' && !Number.isNaN(Date.parse(body.receivedAtIso))
+          ? new Date(body.receivedAtIso).toISOString()
           : new Date().toISOString();
 
-    // Basic payload validation
-    if (!normalizedPhone || !Number.isFinite(amountRaw) || amountRaw <= 0 || !txRefRaw || txRefRaw.length > 100) {
-      const reviewId = await serverStore.mutate((store) => {
-        const id = generateShortId('REV');
-        const nowIso = new Date().toISOString();
-        store.manualReviews[id] = {
-          id,
+      // Strict structural validation on phone, strict positive integer amount, and txRef
+      if (!normalizedPhone || !amountCheck.ok || !txRefRaw || txRefRaw.length > 100) {
+        const reason = !amountCheck.ok
+          ? `Montant invalide : ${amountCheck.error}`
+          : 'Données SMS incomplètes ou invalides (numéro payeur ou référence manquants).';
+
+        const reviewId = await recordManualReviewAndAnomaly({
           orderId: requestedOrderId,
           transactionRef: txRefRaw || undefined,
-          payerPhone: normalizedPhone || 'inconnu',
-          amountReceivedFc: Number.isFinite(amountRaw) ? Math.round(amountRaw) : undefined,
-          reason: 'Données SMS incomplètes ou invalides (numéro, montant ou référence manquants).',
           smsDirection: typeof body.smsDirection === 'string' ? body.smsDirection : undefined,
+          smsSender: typeof body.smsSender === 'string' ? body.smsSender : undefined,
+          rawSmsText:
+            typeof body.rawSmsText === 'string'
+              ? body.rawSmsText
+              : typeof body.smsText === 'string'
+                ? body.smsText
+                : undefined,
           messageType: typeof body.messageType === 'string' ? body.messageType : undefined,
-          receivedAtIso,
-          createdAtIso: nowIso,
-          status: 'open',
-        };
-        store.anomalies.push({
-          id: generateShortId('ANM'),
-          orderId: requestedOrderId,
-          message: `SMS confirmation incomplet (réf: ${txRefRaw || 'absente'})`,
-          createdAtIso: nowIso,
+          payerPhone: normalizedPhone || 'inconnu',
+          amountReceivedFc: amountCheck.ok ? amountCheck.value : undefined,
+          reason,
+          receivedAtIso: fallbackReceivedIso,
+          anomalyMessage: `SMS confirmation invalide (réf: ${txRefRaw || 'absente'}) : ${reason}`,
         });
-        return id;
-      });
-      res.status(400).json({ status: 'manual_review', reviewId, error: 'Données de confirmation invalides.' });
-      return;
-    }
+        res.status(400).json({ status: 'manual_review', reviewId, error: reason });
+        return;
+      }
 
-    const amountReceivedFc = Math.round(amountRaw);
+      const amountReceivedFc = amountCheck.value;
 
-    // Reject non-inbound / payment request / ambiguous SMS
-    const smsCheck = isInboundPaymentSms(body);
-    if (!smsCheck.valid) {
-      const reviewId = await serverStore.mutate((store) => {
-        const id = generateShortId('REV');
-        const nowIso = new Date().toISOString();
-        store.manualReviews[id] = {
-          id,
+      // Strict SMS semantic & coherence classification (never trusts isPaymentConfirmation alone)
+      const smsCheck = classifyAndValidateInboundSms(body, normalizedPhone, amountReceivedFc);
+      if (!smsCheck.valid) {
+        const reviewId = await recordManualReviewAndAnomaly({
           orderId: requestedOrderId,
           transactionRef: txRefRaw,
+          smsDirection: smsCheck.smsDirection,
+          smsSender: smsCheck.smsSender,
+          rawSmsText: smsCheck.rawSmsText,
+          messageType: smsCheck.classifiedType,
           payerPhone: normalizedPhone,
           amountReceivedFc,
           reason: smsCheck.reason || 'SMS non probant.',
-          smsDirection: typeof body.smsDirection === 'string' ? body.smsDirection : undefined,
-          messageType: typeof body.messageType === 'string' ? body.messageType : undefined,
-          receivedAtIso,
-          createdAtIso: nowIso,
-          status: 'open',
-        };
-        store.anomalies.push({
-          id: generateShortId('ANM'),
-          orderId: requestedOrderId,
-          message: `SMS rejeté / mis en vérification (${txRefRaw}) : ${smsCheck.reason}`,
-          createdAtIso: nowIso,
+          receivedAtIso: smsCheck.receivedAtIso,
+          anomalyMessage: `SMS rejeté / vérif. manuelle (${txRefRaw}, type=${smsCheck.classifiedType}) : ${smsCheck.reason}`,
         });
-        return id;
-      });
-      res.status(202).json({
-        status: 'manual_review',
-        reviewId,
-        reason: smsCheck.reason,
-        message: 'Le SMS ne constitue pas une preuve de paiement entrante vérifiée. Placé en vérification manuelle.',
-      });
-      return;
-    }
-
-    // Atomic verification, idempotency check, surplus credit creation, and OTP hashing
-    const result = await serverStore.mutate((store) => {
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-
-      // Idempotency: reject duplicate transactionRef
-      const existingTx = store.processedTransactions[txRefRaw];
-      if (existingTx) {
-        return { kind: 'duplicate' as const, existingTx };
-      }
-
-      // Helper to route to manual review cleanly
-      const queueManualReview = (orderId: string | undefined, expectedAmountFc: number | undefined, reason: string) => {
-        const reviewId = generateShortId('REV');
-        store.manualReviews[reviewId] = {
-          id: reviewId,
-          orderId,
-          transactionRef: txRefRaw,
-          payerPhone: normalizedPhone,
-          amountReceivedFc,
-          expectedAmountFc,
-          reason,
-          smsDirection: 'inbound',
-          messageType: String(body.messageType || 'credit_received'),
-          receivedAtIso,
-          createdAtIso: nowIso,
-          status: 'open',
-        };
-        store.processedTransactions[txRefRaw] = {
-          transactionRef: txRefRaw,
-          orderId,
-          payerPhone: normalizedPhone,
-          amountReceivedFc,
-          outcome: 'manual_review',
-          reason,
-          receivedAtIso,
-          processedAtIso: nowIso,
-        };
-        store.anomalies.push({
-          id: generateShortId('ANM'),
-          orderId,
-          message: `Transaction ${txRefRaw} en vérification manuelle : ${reason}`,
-          createdAtIso: nowIso,
+        res.status(202).json({
+          status: 'manual_review',
+          classifiedType: smsCheck.classifiedType,
+          reviewId,
+          reason: smsCheck.reason,
+          message:
+            'Le SMS ne constitue pas une preuve de paiement entrante cohérente. Placé en vérification manuelle sans génération de code.',
         });
-        return { kind: 'manual_review' as const, reviewId, reason };
-      };
-
-      // Locate order
-      let order: ServerOrder | undefined;
-      if (requestedOrderId) {
-        order = store.orders[requestedOrderId];
-        if (!order) {
-          return queueManualReview(requestedOrderId, undefined, `Commande ${requestedOrderId} introuvable.`);
-        }
-      } else {
-        const candidates = Object.values(store.orders).filter(
-          (o) => o.phoneNumber === normalizedPhone && o.status === 'pending_payment'
-        );
-        if (candidates.length === 0) {
-          return queueManualReview(undefined, undefined, `Aucune commande active trouvée pour ${maskPhoneForLog(normalizedPhone)}.`);
-        }
-        if (candidates.length > 1) {
-          return queueManualReview(undefined, undefined, `Plusieurs commandes actives correspondent au numéro ${maskPhoneForLog(normalizedPhone)}.`);
-        }
-        order = candidates[0];
+        return;
       }
 
-      if (order.status === 'paid') {
-        return queueManualReview(order.orderId, order.amountDueFc, `Commande ${order.orderId} déjà payée (réf. supplémentaire ${txRefRaw}).`);
-      }
-      if (order.status === 'expired' || nowMs >= order.expiresAtMs) {
-        if (order.status === 'pending_payment') {
-          order.status = 'expired';
-          order.updatedAtIso = nowIso;
-        }
-        return queueManualReview(order.orderId, order.amountDueFc, `Commande ${order.orderId} expirée avant réception de la confirmation.`);
-      }
-      if (order.status !== 'pending_payment') {
-        return queueManualReview(order.orderId, order.amountDueFc, `Statut de commande non payable (${order.status}).`);
-      }
-      if (order.phoneNumber !== normalizedPhone) {
-        return queueManualReview(
-          order.orderId,
-          order.amountDueFc,
-          `Numéro payeur différent du numéro enregistré sur la commande ${order.orderId}.`
-        );
-      }
-      if (amountReceivedFc < order.amountDueFc) {
-        return queueManualReview(
-          order.orderId,
-          order.amountDueFc,
-          `Montant insuffisant : reçu ${amountReceivedFc} FC au lieu de ${order.amountDueFc} FC.`
-        );
-      }
-
-      // VALID CONFIRMED PAYMENT (exact or surplus)
-      const surplusFc = amountReceivedFc - order.amountDueFc;
-      order.status = 'paid';
-      order.transactionRef = txRefRaw;
-      order.amountReceivedFc = amountReceivedFc;
-      order.payerPhone = normalizedPhone;
-      order.confirmedAtIso = nowIso;
-      order.updatedAtIso = nowIso;
-
-      // Generate single cryptographically random 6-digit OTP and store ONLY scrypt hash + salt
-      const plainOtp = generateSixDigitOtp();
-      const { salt, hash } = hashOtpCode(plainOtp);
-      order.otpSalt = salt;
-      order.otpHash = hash;
-      order.otpGeneratedAtIso = nowIso;
-      order.otpAttempts = 0;
-      order.otpUsed = false;
-      order.smsDeliveryStatus = 'pending';
-      order.encryptedOtpForRetry = encryptOtpForRetry(plainOtp);
-
-      let surplusId: string | undefined;
-      if (surplusFc > 0) {
-        surplusId = generateShortId('SUR');
-        store.surplusRecords[surplusId] = {
-          surplusId,
-          userId: order.userId,
-          orderId: order.orderId,
-          transactionRef: txRefRaw,
-          payerPhone: normalizedPhone,
-          expectedAmountFc: order.amountDueFc,
-          amountReceivedFc,
-          surplusFc,
-          remainingFc: surplusFc,
-          status: 'available',
-          createdAtIso: nowIso,
-          updatedAtIso: nowIso,
-        };
-        store.creditLedger.push({
-          entryId: generateShortId('LED'),
-          userId: order.userId,
-          type: 'surplus_credit',
-          amountFc: surplusFc,
-          orderId: order.orderId,
-          surplusId,
-          description: `Surplus de paiement sur ${order.orderId} (reçu ${amountReceivedFc} FC / demandé ${order.amountDueFc} FC)`,
-          createdAtIso: nowIso,
-        });
-        serverStore.recomputeCreditBalance(store, order.userId);
-        store.notifications.push({
-          notificationId: generateShortId('NOT'),
-          userId: order.userId,
-          title: 'Surplus de paiement détecté',
-          message: `Un surplus de ${surplusFc} FC a été crédité suite à votre commande ${order.orderId}. Choisissez dans Mon compte d’utiliser ce crédit ou de demander un remboursement.`,
-          isRead: false,
-          createdAtIso: nowIso,
-        });
-      }
-
-      store.notifications.push({
-        notificationId: generateShortId('NOT'),
-        userId: order.userId,
-        title: 'Paiement confirmé',
-        message: `Votre paiement pour la commande ${order.orderId} a été confirmé. Un code à 6 chiffres vous est transmis par SMS.`,
-        isRead: false,
-        createdAtIso: nowIso,
-      });
-
-      store.processedTransactions[txRefRaw] = {
-        transactionRef: txRefRaw,
-        orderId: order.orderId,
+      // Atomic PostgreSQL verification, idempotency lock, surplus credit creation, and hashed OTP
+      const result = await confirmPaymentAtomic({
+        txRef: txRefRaw,
+        requestedOrderId,
         payerPhone: normalizedPhone,
         amountReceivedFc,
-        outcome: surplusFc > 0 ? 'confirmed_with_surplus' : 'confirmed',
-        receivedAtIso,
-        processedAtIso: nowIso,
-      };
+        smsDirection: smsCheck.smsDirection,
+        smsSender: smsCheck.smsSender,
+        rawSmsText: smsCheck.rawSmsText,
+        messageType: smsCheck.classifiedType,
+        receivedAtIso: smsCheck.receivedAtIso,
+      });
 
-      return { kind: 'confirmed' as const, order, plainOtp, surplusFc, surplusId };
-    });
+      if (result.kind === 'duplicate') {
+        res.status(200).json({
+          duplicate: true,
+          status: result.existingOutcome,
+          orderId: result.orderId,
+          message: 'Transaction déjà traitée (idempotente).',
+        });
+        return;
+      }
 
-    if (result.kind === 'duplicate') {
+      if (result.kind === 'manual_review') {
+        res.status(202).json({
+          status: 'manual_review',
+          reviewId: result.reviewId,
+          reason: result.reason,
+          message: 'Transaction placée en vérification manuelle. Aucun code n’a été généré.',
+        });
+        return;
+      }
+
+      // Dispatch OTP SMS via MacroDroid (never returned in HTTP response!)
+      const smsDispatch = await sendOtpSmsToMacroDroid(result.order, result.plainOtp);
+
       res.status(200).json({
-        duplicate: true,
-        status: result.existingTx.outcome,
-        orderId: result.existingTx.orderId,
-        message: 'Transaction déjà traitée (idempotente).',
+        status: result.surplusFc > 0 ? 'confirmed_with_surplus' : 'confirmed',
+        orderId: result.order.orderId,
+        surplusFc: result.surplusFc,
+        surplusId: result.surplusId,
+        smsDeliveryStatus:
+          smsDispatch.status === 'sent'
+            ? 'sent'
+            : smsDispatch.status === 'failed'
+              ? 'failed'
+              : 'not_configured',
+        message:
+          'Paiement confirmé via SMS entrant vérifié (sans API opérateur directe). Code à 6 chiffres généré de manière sécurisée.',
       });
-      return;
-    }
+    })
+  );
 
-    if (result.kind === 'manual_review') {
-      res.status(202).json({
-        status: 'manual_review',
-        reviewId: result.reviewId,
-        reason: result.reason,
-        message: 'Transaction placée en vérification manuelle. Aucun code n’a été généré.',
-      });
-      return;
-    }
+  // 9. FULL 6-digit OTP verification endpoint (PostgreSQL FOR UPDATE + scrypt + timingSafeEqual + lockout + single-use)
+  app.post(
+    '/api/orders/:orderId/verify-code',
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
 
-    // Dispatch OTP SMS via MacroDroid (never returned in API response!)
-    const smsDispatch = await sendOtpSmsToMacroDroid(result.order, result.plainOtp);
-
-    res.status(200).json({
-      status: result.surplusFc > 0 ? 'confirmed_with_surplus' : 'confirmed',
-      orderId: result.order.orderId,
-      surplusFc: result.surplusFc,
-      surplusId: result.surplusId,
-      smsDeliveryStatus:
-        smsDispatch.status === 'sent' ? 'sent' : smsDispatch.status === 'failed' ? 'failed' : 'not_configured',
-      message: 'Paiement confirmé. Code à 6 chiffres généré de manière sécurisée et préparé pour envoi SMS.',
-    });
-  });
-
-  // 9. FULL 6-digit OTP verification endpoint (scrypt + timingSafeEqual + rate limit + single-use)
-  app.post('/api/orders/:orderId/verify-code', async (req: Request, res: Response) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-
-    const orderId = req.params.orderId;
-    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-    if (!isValidSafeId(orderId) || !/^[0-9]{6}$/.test(code)) {
-      res.status(400).json({ error: 'Veuillez saisir un code valide composé exactement de 6 chiffres.' });
-      return;
-    }
-
-    const outcome = await serverStore.mutate((store) => {
-      const order = store.orders[orderId];
-      if (!order) {
-        return { http: 404 as const, error: 'Commande introuvable.' };
-      }
-      if (order.userId !== user.uid) {
-        return { http: 403 as const, error: 'Cette commande n’appartient pas à votre compte Google.' };
-      }
-      if (order.status !== 'paid') {
-        return {
-          http: 409 as const,
-          error:
-            order.status === 'expired'
-              ? 'Cette commande est expirée et ne peut plus être validée.'
-              : 'Le paiement de cette commande n’a pas encore été confirmé.',
-        };
-      }
-      if (order.otpUsed) {
-        return { http: 409 as const, error: 'Ce code a déjà été utilisé pour cette commande.' };
-      }
-      if (!order.otpHash || !order.otpSalt) {
-        return { http: 409 as const, error: 'Aucun code actif n’a été généré pour cette commande.' };
+      const orderId = req.params.orderId;
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      if (!isValidSafeId(orderId) || !/^[0-9]{6}$/.test(code)) {
+        res.status(400).json({
+          error: 'Veuillez saisir un code valide composé exactement de 6 chiffres.',
+        });
+        return;
       }
 
-      const nowMs = Date.now();
-      if (order.otpLockedUntilMs && nowMs < order.otpLockedUntilMs) {
-        const waitMin = Math.ceil((order.otpLockedUntilMs - nowMs) / 60_000);
-        return {
-          http: 429 as const,
-          error: `Trop de tentatives incorrectes. Réessayez dans ${waitMin} minute(s).`,
-        };
-      }
-
-      const valid = verifyOtpHash(code, order.otpSalt, order.otpHash);
-      if (!valid) {
-        order.otpAttempts += 1;
-        order.updatedAtIso = new Date(nowMs).toISOString();
-        if (order.otpAttempts >= MAX_OTP_ATTEMPTS) {
-          order.otpLockedUntilMs = nowMs + OTP_LOCKOUT_MS;
-          order.otpAttempts = 0;
-          store.anomalies.push({
-            id: generateShortId('ANM'),
-            orderId: order.orderId,
-            message: `Blocage temporaire OTP (5 échecs) sur ${order.orderId}`,
-            createdAtIso: order.updatedAtIso,
-          });
-          return {
-            http: 429 as const,
-            error: 'Trop de tentatives incorrectes. La validation est temporairement bloquée pendant 15 minutes.',
-          };
-        }
-        const remaining = MAX_OTP_ATTEMPTS - order.otpAttempts;
-        return {
-          http: 400 as const,
-          error: `Code incorrect. Il vous reste ${remaining} tentative(s).`,
-        };
-      }
-
-      // SUCCESS: invalidate code permanently & create server-authoritative book entitlements
-      const nowIso = new Date(nowMs).toISOString();
-      order.otpUsed = true;
-      order.otpVerifiedAtIso = nowIso;
-      order.updatedAtIso = nowIso;
-      delete order.encryptedOtpForRetry;
-
-      const unlockedBookIds: string[] = [];
-      for (const bookId of order.bookIds) {
-        const entKey = `${user.uid}::${bookId}`;
-        store.entitlements[entKey] = {
-          key: entKey,
-          userId: user.uid,
-          bookId,
-          orderId: order.orderId,
-          status: 'active',
-          unlockedAtIso: nowIso,
-        };
-        unlockedBookIds.push(bookId);
-      }
-
-      store.notifications.push({
-        notificationId: generateShortId('NOT'),
+      const outcome = await verifyOtpAtomic({
         userId: user.uid,
-        title: 'Livres débloqués',
-        message: `Votre code a été validé. Vos livres de la commande ${order.orderId} sont désormais accessibles dans Mes livres.`,
-        isRead: false,
-        createdAtIso: nowIso,
+        orderId,
+        code,
+        maxAttempts: MAX_OTP_ATTEMPTS,
+        lockoutMs: OTP_LOCKOUT_MS,
       });
 
-      return { http: 200 as const, unlockedBookIds, orderId: order.orderId };
-    });
+      if (outcome.http !== 200) {
+        res.status(outcome.http).json({ error: outcome.error });
+        return;
+      }
 
-    if (outcome.http !== 200) {
-      res.status(outcome.http).json({ error: outcome.error });
-      return;
-    }
-
-    res.json({
-      unlockedBookIds: outcome.unlockedBookIds,
-      orderId: outcome.orderId,
-      message: 'Code validé avec succès ! Vos livres sont maintenant disponibles dans Mes livres.',
-    });
-  });
+      res.json({
+        unlockedBookIds: outcome.unlockedBookIds,
+        orderId: outcome.orderId,
+        message:
+          'Code validé avec succès ! Vos livres sont maintenant disponibles dans Mes livres.',
+      });
+    })
+  );
 
   // 10. Surplus choice: Option A (use_credit) / Option B (request_refund)
-  app.post('/api/surplus/:surplusId/choose', async (req: Request, res: Response) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  app.post(
+    '/api/surplus/:surplusId/choose',
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
 
-    const surplusId = req.params.surplusId;
-    const choice = req.body?.choice;
-    if (!isValidSafeId(surplusId) || (choice !== 'use_credit' && choice !== 'request_refund')) {
-      res.status(400).json({ error: 'Choix invalide (use_credit ou request_refund requis).' });
-      return;
-    }
-
-    const result = await serverStore.mutate((store) => {
-      const record = store.surplusRecords[surplusId];
-      if (!record || record.userId !== user.uid) {
-        return { http: 404 as const, error: 'Surplus introuvable.' };
-      }
-      if (record.status !== 'available') {
-        return { http: 409 as const, error: `Ce surplus a déjà été traité (${record.status}).` };
+      const surplusId = req.params.surplusId;
+      const choice = req.body?.choice;
+      if (!isValidSafeId(surplusId) || (choice !== 'use_credit' && choice !== 'request_refund')) {
+        res.status(400).json({ error: 'Choix invalide (use_credit ou request_refund requis).' });
+        return;
       }
 
-      const nowIso = new Date().toISOString();
-      if (choice === 'use_credit') {
-        record.choice = 'use_credit';
-        record.status = 'applied_to_credit';
-        record.updatedAtIso = nowIso;
-        return {
-          http: 200 as const,
-          status: record.status,
-          creditBalanceFc: serverStore.recomputeCreditBalance(store, user.uid),
-          message: `Votre surplus de ${record.surplusFc} FC reste disponible dans votre solde crédit pour vos prochains achats.`,
-        };
+      const result = await chooseSurplusAtomic(user.uid, surplusId, choice);
+      if (result.http !== 200) {
+        res.status(result.http).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    })
+  );
+
+  // 11. Protected PDF streaming endpoint (PostgreSQL entitlement JOIN verified paid order)
+  app.get(
+    '/api/books/:bookId/pdf',
+    asyncHandler(async (req: Request, res: Response) => {
+      const bookId = req.params.bookId;
+      if (!isValidSafeId(bookId)) {
+        res.status(400).json({ error: 'Identifiant de livre invalide.' });
+        return;
       }
 
-      // Option B: request_refund — reserve atomically from user balance so it cannot be double-spent
-      const availableBalance = serverStore.recomputeCreditBalance(store, user.uid);
-      if (availableBalance < record.remainingFc) {
-        return {
-          http: 409 as const,
-          error: 'Votre solde crédit disponible est insuffisant pour rembourser intégralement ce surplus (déjà partiellement utilisé).',
-        };
+      const book = findCanonicalBook(bookId);
+      if (!book) {
+        res.status(404).json({ error: 'Livre introuvable.' });
+        return;
       }
 
-      const refundId = generateShortId('REF');
-      record.choice = 'request_refund';
-      record.status = 'refund_requested';
-      record.updatedAtIso = nowIso;
+      const user = await requireAuth(req, res);
+      if (!user) return;
 
-      store.refundRequests[refundId] = {
-        refundId,
-        userId: user.uid,
-        surplusId: record.surplusId,
-        orderId: record.orderId,
-        payerPhone: record.payerPhone,
-        requestedAmountFc: record.remainingFc,
-        transferFeeFc: 0,
-        netRefundedFc: record.remainingFc,
-        status: 'requested',
-        createdAtIso: nowIso,
-      };
+      const authorized = await isBookAuthorizedForUser(user.uid, book.id);
+      if (!authorized) {
+        res.status(403).json({
+          error:
+            'Accès refusé : l’accès au PDF nécessite une commande payée et un code à 6 chiffres validé sur ce compte.',
+        });
+        return;
+      }
 
-      store.creditLedger.push({
-        entryId: generateShortId('LED'),
-        userId: user.uid,
-        type: 'refund_reserved',
-        amountFc: -record.remainingFc,
-        orderId: record.orderId,
-        surplusId: record.surplusId,
-        refundId,
-        description: `Montant réservé pour demande de remboursement ${refundId} (d’éventuels frais de transfert pourront s’appliquer).`,
-        createdAtIso: nowIso,
+      const resolvedPath = path.resolve(PRIVATE_BOOKS_DIR, book.privateFileName);
+      if (!resolvedPath.startsWith(PRIVATE_BOOKS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+        res.status(404).json({ error: 'Fichier numérique indisponible sur le serveur.' });
+        return;
+      }
+
+      const download = req.query.download === '1';
+      const safeFilename = `${book.id}.pdf`;
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `${download ? 'attachment' : 'inline'}; filename="${safeFilename}"`
+      );
+
+      const stream = fs.createReadStream(resolvedPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Erreur lors de la lecture du document PDF.' });
+        }
       });
+      stream.pipe(res);
+    })
+  );
 
-      return {
-        http: 200 as const,
-        status: record.status,
-        refundId,
-        creditBalanceFc: serverStore.recomputeCreditBalance(store, user.uid),
-        message: `Demande de remboursement (${refundId}) enregistrée. D’éventuels frais de transfert Mobile Money vous seront communiqués avant l’exécution.`,
-      };
-    });
-
-    if (result.http !== 200) {
-      res.status(result.http).json({ error: result.error });
-      return;
-    }
-    res.json(result);
-  });
-
-  // 11. Protected PDF streaming endpoint (STRICTLY checks server-authoritative entitlement linked to verified paid order)
-  app.get('/api/books/:bookId/pdf', async (req: Request, res: Response) => {
-    const bookId = req.params.bookId;
-    if (!isValidSafeId(bookId)) {
-      res.status(400).json({ error: 'Identifiant de livre invalide.' });
-      return;
-    }
-
-    const book = findCanonicalBook(bookId);
-    if (!book) {
-      res.status(404).json({ error: 'Livre introuvable.' });
-      return;
-    }
-
-    const user = await requireAuth(req, res);
-    if (!user) return;
-
-    const authorized = await serverStore.read((store) => {
-      const ent = store.entitlements[`${user.uid}::${book.id}`];
-      if (!ent || ent.status !== 'active' || ent.userId !== user.uid) return false;
-      const order = store.orders[ent.orderId];
-      if (!order || order.userId !== user.uid || order.status !== 'paid') return false;
-      // Must be OTP-verified (or 100% paid via verified client credit)
-      return order.otpUsed === true;
-    });
-
-    if (!authorized) {
-      res.status(403).json({
-        error:
-          "Accès refusé : l’accès au PDF nécessite une commande payée et un code à 6 chiffres validé sur ce compte.",
-      });
-      return;
-    }
-
-    const resolvedPath = path.resolve(PRIVATE_BOOKS_DIR, book.privateFileName);
-    if (!resolvedPath.startsWith(PRIVATE_BOOKS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-      res.status(404).json({ error: 'Fichier numérique indisponible sur le serveur.' });
-      return;
-    }
-
-    const download = req.query.download === '1';
-    const safeFilename = `${book.id}.pdf`;
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate, max-age=0');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader(
-      'Content-Disposition',
-      `${download ? 'attachment' : 'inline'}; filename="${safeFilename}"`
-    );
-
-    const stream = fs.createReadStream(resolvedPath);
-    stream.on('error', () => {
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'Erreur lors de la lecture du document PDF.' });
-      }
-    });
-    stream.pipe(res);
-  });
-
-  // 12. Admin routes (daily report at 18:00 Lubumbashi, manual review, SMS retry, refund completion)
+  // 12. Admin routes
   async function requireAdmin(req: Request, res: Response): Promise<boolean> {
     let user: AuthenticatedUser | null = null;
     const token = extractBearerToken(req);
@@ -1275,122 +1067,113 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     return true;
   }
 
-  app.get('/api/admin/daily-report', async (req: Request, res: Response) => {
-    if (!(await requireAdmin(req, res))) return;
-    await serverStore.sweepExpiredOrders();
-    const dateKey =
-      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
-        ? req.query.date
-        : undefined;
-    const report = await serverStore.read((store) => buildDailyReport(store, dateKey));
-    res.json({ report, smsText: formatDailyReportSms(report) });
-  });
+  app.get(
+    '/api/admin/daily-report',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await requireAdmin(req, res))) return;
+      await sweepExpiredOrders();
+      const dateKey =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : undefined;
+      const report = await buildDailyReport(dateKey);
+      res.json({ report, smsText: formatDailyReportSms(report) });
+    })
+  );
 
-  app.post('/api/admin/daily-report/send', async (req: Request, res: Response) => {
-    if (!(await requireAdmin(req, res))) return;
-    const dateKey =
-      typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
-        ? req.body.date
-        : undefined;
-    const force = Boolean(req.body?.force);
-    const report = await generateAndSendDailyReport(dateKey, force);
-    res.json({ report, smsText: formatDailyReportSms(report) });
-  });
+  app.post(
+    '/api/admin/daily-report/send',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await requireAdmin(req, res))) return;
+      const dateKey =
+        typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
+          ? req.body.date
+          : undefined;
+      const force = Boolean(req.body?.force);
+      const report = await generateAndSendDailyReport(dateKey, force);
+      res.json({ report, smsText: formatDailyReportSms(report) });
+    })
+  );
 
-  app.get('/api/admin/manual-review', async (req: Request, res: Response) => {
-    if (!(await requireAdmin(req, res))) return;
-    const items = await serverStore.read((store) =>
-      Object.values(store.manualReviews).sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
-    );
-    res.json({ items });
-  });
+  app.get(
+    '/api/admin/manual-review',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await requireAdmin(req, res))) return;
+      const items = await getManualReviewItems();
+      res.json({ items });
+    })
+  );
 
-  app.post('/api/admin/orders/:orderId/retry-otp-sms', async (req: Request, res: Response) => {
-    if (!(await requireAdmin(req, res))) return;
-    const orderId = req.params.orderId;
-    if (!isValidSafeId(orderId)) {
-      res.status(400).json({ error: 'Identifiant de commande invalide.' });
-      return;
-    }
-    const order = await serverStore.read((s) => s.orders[orderId]);
-    if (!order || order.status !== 'paid') {
-      res.status(404).json({ error: 'Commande payée introuvable.' });
-      return;
-    }
-    if (order.otpUsed) {
-      res.status(409).json({ error: 'Le code de cette commande a déjà été utilisé.' });
-      return;
-    }
-    if (!order.encryptedOtpForRetry) {
-      res.status(409).json({ error: 'Aucun SMS en attente de réémission pour cette commande.' });
-      return;
-    }
-    const plainOtp = decryptOtpForRetry(order.encryptedOtpForRetry);
-    if (!plainOtp) {
-      res.status(500).json({ error: 'Impossible de déchiffrer le code en attente (clé de chiffrement modifiée).' });
-      return;
-    }
-    const dispatch = await sendOtpSmsToMacroDroid(order, plainOtp);
-    res.json({ smsDeliveryStatus: dispatch.status, error: dispatch.error });
-  });
-
-  app.post('/api/admin/refunds/:refundId/complete', async (req: Request, res: Response) => {
-    if (!(await requireAdmin(req, res))) return;
-    const refundId = req.params.refundId;
-    const transferFeeFc = Math.max(0, Math.round(Number(req.body?.transferFeeFc || 0)));
-    const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 240) : undefined;
-
-    if (!isValidSafeId(refundId)) {
-      res.status(400).json({ error: 'Identifiant de remboursement invalide.' });
-      return;
-    }
-
-    const result = await serverStore.mutate((store) => {
-      const ref = store.refundRequests[refundId];
-      if (!ref) return { http: 404 as const, error: 'Demande de remboursement introuvable.' };
-      if (ref.status !== 'requested') {
-        return { http: 409 as const, error: `Remboursement déjà traité (${ref.status}).` };
+  app.post(
+    '/api/admin/orders/:orderId/retry-otp-sms',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await requireAdmin(req, res))) return;
+      const orderId = req.params.orderId;
+      if (!isValidSafeId(orderId)) {
+        res.status(400).json({ error: 'Identifiant de commande invalide.' });
+        return;
       }
-      if (transferFeeFc > ref.requestedAmountFc) {
-        return { http: 400 as const, error: 'Les frais ne peuvent pas dépasser le montant demandé.' };
+      const order = await getOrderById(orderId);
+      if (!order || order.status !== 'paid') {
+        res.status(404).json({ error: 'Commande payée introuvable.' });
+        return;
       }
-      const nowIso = new Date().toISOString();
-      ref.transferFeeFc = transferFeeFc;
-      ref.netRefundedFc = ref.requestedAmountFc - transferFeeFc;
-      ref.status = 'completed';
-      ref.completedAtIso = nowIso;
-      ref.note = note;
+      if (order.otpUsed) {
+        res.status(409).json({ error: 'Le code de cette commande a déjà été utilisé.' });
+        return;
+      }
+      if (!order.encryptedOtpForRetry) {
+        res.status(409).json({ error: 'Aucun SMS en attente de réémission pour cette commande.' });
+        return;
+      }
+      const plainOtp = decryptOtpForRetry(order.encryptedOtpForRetry);
+      if (!plainOtp) {
+        res.status(500).json({
+          error: 'Impossible de déchiffrer le code en attente (clé de chiffrement modifiée).',
+        });
+        return;
+      }
+      const dispatch = await sendOtpSmsToMacroDroid(order, plainOtp);
+      res.json({ smsDeliveryStatus: dispatch.status, error: dispatch.error });
+    })
+  );
 
-      const sur = store.surplusRecords[ref.surplusId];
-      if (sur) {
-        sur.status = 'refund_completed';
-        sur.remainingFc = 0;
-        sur.updatedAtIso = nowIso;
+  app.post(
+    '/api/admin/refunds/:refundId/complete',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await requireAdmin(req, res))) return;
+      const refundId = req.params.refundId;
+      if (!isValidSafeId(refundId)) {
+        res.status(400).json({ error: 'Identifiant de remboursement invalide.' });
+        return;
       }
 
-      store.creditLedger.push({
-        entryId: generateShortId('LED'),
-        userId: ref.userId,
-        type: 'refund_completed',
-        amountFc: 0,
-        orderId: ref.orderId,
-        surplusId: ref.surplusId,
-        refundId: ref.refundId,
-        description: `Remboursement exécuté : ${ref.netRefundedFc} FC net (frais : ${transferFeeFc} FC)`,
-        createdAtIso: nowIso,
-      });
+      // Strict integer validation on transferFeeFc
+      let transferFeeFc = 0;
+      if (
+        req.body?.transferFeeFc !== undefined &&
+        req.body?.transferFeeFc !== null &&
+        req.body?.transferFeeFc !== ''
+      ) {
+        const feeCheck = parseStrictNonNegativeIntFc(req.body.transferFeeFc);
+        if (!feeCheck.ok) {
+          res.status(400).json({ error: feeCheck.error });
+          return;
+        }
+        transferFeeFc = feeCheck.value;
+      }
 
-      return { http: 200 as const, refund: ref };
-    });
+      const note = typeof req.body?.note === 'string' ? req.body.note.slice(0, 240) : undefined;
+      const result = await completeRefundAtomic(refundId, transferFeeFc, note);
+      if (result.http !== 200) {
+        res.status(result.http).json({ error: result.error });
+        return;
+      }
+      res.json({ refund: result.refund });
+    })
+  );
 
-    if (result.http !== 200) {
-      res.status(result.http).json({ error: result.error });
-      return;
-    }
-    res.json({ refund: result.refund });
-  });
-
-  // Safe JSON error handler
+  // Safe JSON error handler (never leaks SQL statements, table names, or credentials)
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('Unhandled server error:', err.message);
     if (!res.headersSent) {

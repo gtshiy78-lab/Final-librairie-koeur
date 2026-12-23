@@ -1,8 +1,21 @@
-import { dispatchMacroDroidEvent, getMacroDroidConfig } from './macrodroid';
-import { serverStore } from './store';
-import type { DailyReportRecord, ServerStoreData } from './types';
+import crypto from 'crypto';
+import { eq, sql } from 'drizzle-orm';
+import { db } from '../src/db/index.ts';
+import {
+  anomalies,
+  creditLedger,
+  dailyReports,
+  manualReviews,
+  orders,
+  refundRequests,
+  surplusRecords,
+} from '../src/db/schema.ts';
+import { dispatchMacroDroidEvent, getMacroDroidConfig } from './macrodroid.ts';
+import { sweepExpiredOrders } from './store.ts';
+import type { DailyReportRecord } from './types.ts';
 
 export const REPORT_TIMEZONE = 'Africa/Lubumbashi';
+const DISPATCH_LEASE_MS = 60_000;
 
 export function getLubumbashiDateParts(date = new Date()): {
   dateKey: string;
@@ -35,17 +48,65 @@ function formatDateKeyInLubumbashi(isoString: string): string {
   return getLubumbashiDateParts(new Date(isoString)).dateKey;
 }
 
-export function buildDailyReport(
-  store: Readonly<ServerStoreData>,
-  targetDateKey?: string
-): DailyReportRecord {
+function mapReportRow(row: typeof dailyReports.$inferSelect): DailyReportRecord {
+  return {
+    dateKey: row.dateKey,
+    timezone: 'Africa/Lubumbashi',
+    generatedAtIso: row.generatedAtIso,
+    ordersCount: row.ordersCount,
+    paidOrdersCount: row.paidOrdersCount,
+    booksSoldCount: row.booksSoldCount,
+    totalSalesAmountFc: row.totalSalesAmountFc,
+    totalCollectedAmountFc: row.totalCollectedAmountFc,
+    creditsStillOwedFc: row.creditsStillOwedFc,
+    surplusReceivedFc: row.surplusReceivedFc,
+    surplusClients: row.surplusClientsJson,
+    refundsRequestedCount: row.refundsRequestedCount,
+    refundsRequestedFc: row.refundsRequestedFc,
+    refundsCompletedCount: row.refundsCompletedCount,
+    refundsCompletedFc: row.refundsCompletedFc,
+    totalFeesFc: row.totalFeesFc,
+    expiredOrdersCount: row.expiredOrdersCount,
+    pendingManualReviewCount: row.pendingManualReviewCount,
+    anomalies: row.anomaliesJson,
+    smsDispatchStatus: row.smsDispatchStatus as DailyReportRecord['smsDispatchStatus'],
+    sentAtIso: row.sentAtIso ?? undefined,
+  };
+}
+
+/**
+ * Builds the daily report directly from PostgreSQL tables with strict accounting separation:
+ * - totalSalesAmountFc: value of confirmed paid orders (chiffre d'affaires)
+ * - totalCollectedAmountFc: actual cash received via verified inbound Mobile Money SMS
+ * - creditsStillOwedFc: positive customer credit balances summed per user from credit_ledger (liability, NEVER profit)
+ */
+export async function buildDailyReport(targetDateKey?: string): Promise<DailyReportRecord> {
   const dateKey = targetDateKey || getLubumbashiDateParts().dateKey;
   const generatedAtIso = new Date().toISOString();
 
-  const ordersOfDay = Object.values(store.orders).filter(
+  const [allOrders, allSurplus, allRefunds, openReviews, allAnomalies, userBalances] =
+    await Promise.all([
+      db.select().from(orders),
+      db.select().from(surplusRecords),
+      db.select().from(refundRequests),
+      db
+        .select({ id: manualReviews.id })
+        .from(manualReviews)
+        .where(eq(manualReviews.status, 'open')),
+      db.select().from(anomalies),
+      db
+        .select({
+          userId: creditLedger.userId,
+          balance: sql<string>`COALESCE(SUM(${creditLedger.amountFc}), 0)`,
+        })
+        .from(creditLedger)
+        .groupBy(creditLedger.userId),
+    ]);
+
+  const ordersOfDay = allOrders.filter(
     (o) => formatDateKeyInLubumbashi(o.createdAtIso) === dateKey
   );
-  const paidOrdersOfDay = Object.values(store.orders).filter(
+  const paidOrdersOfDay = allOrders.filter(
     (o) =>
       o.status === 'paid' &&
       o.confirmedAtIso &&
@@ -53,10 +114,6 @@ export function buildDailyReport(
   );
   const expiredOrdersOfDay = ordersOfDay.filter((o) => o.status === 'expired');
 
-  // Strict accounting separation:
-  // - totalSalesAmountFc: value of confirmed paid orders (chiffre d'affaires)
-  // - totalCollectedAmountFc: actual cash received via confirmed inbound SMS
-  // - creditsStillOwedFc: liability still owed to customers across all accounts (NEVER profit!)
   const booksSoldCount = paidOrdersOfDay.reduce((sum, o) => sum + o.quantity, 0);
   const totalSalesAmountFc = paidOrdersOfDay.reduce((sum, o) => sum + o.subtotalFc, 0);
   const totalCollectedAmountFc = paidOrdersOfDay.reduce(
@@ -64,20 +121,20 @@ export function buildDailyReport(
     0
   );
 
-  const creditsStillOwedFc = Object.values(store.userCreditBalances).reduce(
-    (sum, bal) => sum + Math.max(0, bal),
-    0
-  );
+  const creditsStillOwedFc = userBalances.reduce((sum, row) => {
+    const bal = Number(row.balance);
+    return sum + (Number.isFinite(bal) && bal > 0 ? Math.round(bal) : 0);
+  }, 0);
 
-  const surplusOfDay = Object.values(store.surplusRecords).filter(
+  const surplusOfDay = allSurplus.filter(
     (s) => formatDateKeyInLubumbashi(s.createdAtIso) === dateKey
   );
   const surplusReceivedFc = surplusOfDay.reduce((sum, s) => sum + s.surplusFc, 0);
 
-  const refundsRequestedOfDay = Object.values(store.refundRequests).filter(
+  const refundsRequestedOfDay = allRefunds.filter(
     (r) => formatDateKeyInLubumbashi(r.createdAtIso) === dateKey
   );
-  const refundsCompletedOfDay = Object.values(store.refundRequests).filter(
+  const refundsCompletedOfDay = allRefunds.filter(
     (r) =>
       r.status === 'completed' &&
       r.completedAtIso &&
@@ -94,15 +151,10 @@ export function buildDailyReport(
   );
   const totalFeesFc = refundsCompletedOfDay.reduce((sum, r) => sum + r.transferFeeFc, 0);
 
-  const pendingManualReviewCount = Object.values(store.manualReviews).filter(
-    (m) => m.status === 'open'
-  ).length;
-
-  const anomaliesOfDay = store.anomalies
+  const anomaliesOfDay = allAnomalies
     .filter((a) => formatDateKeyInLubumbashi(a.createdAtIso) === dateKey)
     .map((a) => a.message);
 
-  // Surface undelivered OTP SMS or failed MacroDroid order notifications as anomalies
   for (const o of ordersOfDay) {
     if (o.gatewayStatus === 'failed') {
       anomaliesOfDay.push(`Notification MacroDroid échouée pour ${o.orderId}`);
@@ -136,7 +188,7 @@ export function buildDailyReport(
     refundsCompletedFc,
     totalFeesFc,
     expiredOrdersCount: expiredOrdersOfDay.length,
-    pendingManualReviewCount,
+    pendingManualReviewCount: openReviews.length,
     anomalies: anomaliesOfDay.slice(0, 30),
     smsDispatchStatus: 'not_configured',
   };
@@ -164,51 +216,167 @@ export function formatDailyReportSms(report: DailyReportRecord): string {
   ].join('\n');
 }
 
+/**
+ * Atomically claims the dispatch lease in PostgreSQL so concurrent instances
+ * never send duplicate daily reports for the same dateKey.
+ * Allows immediate retry after `failed` / `not_configured`, or takeover of an expired `sending` lease.
+ */
+async function claimDailyReportDispatch(
+  dateKey: string,
+  report: DailyReportRecord,
+  lockOwner: string,
+  force: boolean,
+  leaseMs = DISPATCH_LEASE_MS
+): Promise<{ claimed: true } | { claimed: false; existing: DailyReportRecord }> {
+  const nowMs = Date.now();
+  const lockUntilMs = nowMs + leaseMs;
+
+  return db.transaction(async (tx) => {
+    await tx
+      .insert(dailyReports)
+      .values({
+        dateKey,
+        timezone: REPORT_TIMEZONE,
+        generatedAtIso: report.generatedAtIso,
+        ordersCount: report.ordersCount,
+        paidOrdersCount: report.paidOrdersCount,
+        booksSoldCount: report.booksSoldCount,
+        totalSalesAmountFc: report.totalSalesAmountFc,
+        totalCollectedAmountFc: report.totalCollectedAmountFc,
+        creditsStillOwedFc: report.creditsStillOwedFc,
+        surplusReceivedFc: report.surplusReceivedFc,
+        surplusClientsJson: report.surplusClients,
+        refundsRequestedCount: report.refundsRequestedCount,
+        refundsRequestedFc: report.refundsRequestedFc,
+        refundsCompletedCount: report.refundsCompletedCount,
+        refundsCompletedFc: report.refundsCompletedFc,
+        totalFeesFc: report.totalFeesFc,
+        expiredOrdersCount: report.expiredOrdersCount,
+        pendingManualReviewCount: report.pendingManualReviewCount,
+        anomaliesJson: report.anomalies,
+        smsDispatchStatus: 'not_configured',
+        dispatchAttempts: 0,
+      })
+      .onConflictDoNothing({ target: dailyReports.dateKey });
+
+    const claimed = await tx
+      .update(dailyReports)
+      .set({
+        generatedAtIso: report.generatedAtIso,
+        ordersCount: report.ordersCount,
+        paidOrdersCount: report.paidOrdersCount,
+        booksSoldCount: report.booksSoldCount,
+        totalSalesAmountFc: report.totalSalesAmountFc,
+        totalCollectedAmountFc: report.totalCollectedAmountFc,
+        creditsStillOwedFc: report.creditsStillOwedFc,
+        surplusReceivedFc: report.surplusReceivedFc,
+        surplusClientsJson: report.surplusClients,
+        refundsRequestedCount: report.refundsRequestedCount,
+        refundsRequestedFc: report.refundsRequestedFc,
+        refundsCompletedCount: report.refundsCompletedCount,
+        refundsCompletedFc: report.refundsCompletedFc,
+        totalFeesFc: report.totalFeesFc,
+        expiredOrdersCount: report.expiredOrdersCount,
+        pendingManualReviewCount: report.pendingManualReviewCount,
+        anomaliesJson: report.anomalies,
+        smsDispatchStatus: 'sending',
+        dispatchLockOwner: lockOwner,
+        dispatchLockedUntilMs: lockUntilMs,
+        dispatchAttempts: sql`${dailyReports.dispatchAttempts} + 1`,
+        lastError: null,
+      })
+      .where(
+        sql`${dailyReports.dateKey} = ${dateKey} AND (
+          ${dailyReports.smsDispatchStatus} IN ('not_configured', 'failed')
+          OR (${dailyReports.smsDispatchStatus} = 'sending' AND COALESCE(${dailyReports.dispatchLockedUntilMs}, 0) < ${nowMs})
+          OR (${force ? sql`TRUE` : sql`FALSE`} AND ${dailyReports.smsDispatchStatus} = 'sent')
+        )`
+      )
+      .returning({ dateKey: dailyReports.dateKey });
+
+    if (claimed.length > 0) {
+      return { claimed: true as const };
+    }
+
+    const [existing] = await tx
+      .select()
+      .from(dailyReports)
+      .where(eq(dailyReports.dateKey, dateKey))
+      .limit(1);
+
+    return {
+      claimed: false as const,
+      existing: existing ? mapReportRow(existing) : report,
+    };
+  });
+}
+
 export async function generateAndSendDailyReport(
   targetDateKey?: string,
   force = false
 ): Promise<DailyReportRecord> {
-  await serverStore.sweepExpiredOrders();
+  await sweepExpiredOrders();
   const dateKey = targetDateKey || getLubumbashiDateParts().dateKey;
+  const lockOwner = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
 
-  const existing = await serverStore.read((store) => store.dailyReports[dateKey]);
-  if (existing && existing.smsDispatchStatus === 'sent' && !force) {
-    return existing;
+  const report = await buildDailyReport(dateKey);
+  const claim = await claimDailyReportDispatch(dateKey, report, lockOwner, force);
+  if (!claim.claimed) {
+    return claim.existing;
   }
 
-  const report = await serverStore.read((store) => buildDailyReport(store, dateKey));
   const { adminSmsNumbers } = getMacroDroidConfig();
+  let finalStatus: 'sent' | 'failed' | 'not_configured' = 'failed';
+  let lastError: string | null = null;
 
-  const dispatch = await dispatchMacroDroidEvent(
-    'daily_report',
-    {
-      dateKey: report.dateKey,
-      timezone: report.timezone,
-      adminNumbers: adminSmsNumbers,
-      smsText: formatDailyReportSms(report),
-      report,
-    },
-    `daily-report-${report.dateKey}`
-  );
+  try {
+    const dispatch = await dispatchMacroDroidEvent(
+      'daily_report',
+      {
+        dateKey: report.dateKey,
+        timezone: report.timezone,
+        adminNumbers: adminSmsNumbers,
+        smsText: formatDailyReportSms(report),
+        report,
+      },
+      `daily-report-${report.dateKey}`
+    );
+    finalStatus =
+      dispatch.status === 'sent'
+        ? 'sent'
+        : dispatch.status === 'failed'
+          ? 'failed'
+          : 'not_configured';
+    lastError = dispatch.error ?? null;
+  } catch (err) {
+    finalStatus = 'failed';
+    lastError = (err as Error).message || 'Erreur réseau lors de l’envoi du rapport.';
+  }
 
-  const finalized: DailyReportRecord = {
-    ...report,
-    smsDispatchStatus: dispatch.status === 'sent' ? 'sent' : dispatch.status === 'failed' ? 'failed' : 'not_configured',
-    sentAtIso: dispatch.status === 'sent' ? new Date().toISOString() : undefined,
-  };
+  const sentAtIso = finalStatus === 'sent' ? new Date().toISOString() : null;
 
-  await serverStore.mutate((store) => {
-    store.dailyReports[dateKey] = finalized;
-  });
+  const [saved] = await db
+    .update(dailyReports)
+    .set({
+      smsDispatchStatus: finalStatus,
+      dispatchLockOwner: null,
+      dispatchLockedUntilMs: null,
+      lastError,
+      ...(sentAtIso ? { sentAtIso } : {}),
+    })
+    .where(
+      sql`${dailyReports.dateKey} = ${dateKey} AND ${dailyReports.dispatchLockOwner} = ${lockOwner}`
+    )
+    .returning();
 
-  return finalized;
+  return saved ? mapReportRow(saved) : { ...report, smsDispatchStatus: finalStatus, sentAtIso: sentAtIso ?? undefined };
 }
 
 let schedulerHandle: ReturnType<typeof setInterval> | null = null;
 
 /**
  * Starts the 18:00 Africa/Lubumbashi daily report scheduler.
- * Idempotent: checks persisted dailyReports[dateKey] so restarts never duplicate a sent report.
+ * Idempotent across restarts and multiple instances via atomic SQL lease reservation.
  */
 export function startDailyReportScheduler(): void {
   if (schedulerHandle) return;

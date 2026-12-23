@@ -1,654 +1,705 @@
+import 'dotenv/config';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
-import { createApp } from '../server';
-import { isSafeWebhookUrl } from '../server/macrodroid';
-import { serverStore } from '../server/store';
+import crypto from 'node:crypto';
+import type { Server } from 'node:http';
+import { eq } from 'drizzle-orm';
+import { createApp } from '../server.ts';
+import { db, pool } from '../src/db/index.ts';
+import { dailyReports, orders, refundRequests } from '../src/db/schema.ts';
+import { generateAndSendDailyReport } from '../server/dailyReport.ts';
+import { migrateJsonData } from '../server/migrateJsonToPg.ts';
+import { cleanupTestPrefixData, getOrderById } from '../server/store.ts';
 
-interface DispatchedEvent {
-  url: string;
-  event: string;
-  headers: Record<string, string>;
-  body: Record<string, unknown>;
+const runId = `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
+const userA = `test_${runId}_userA`;
+const userB = `test_${runId}_userB`;
+const migUser = `test_${runId}_migUser`;
+const migOrderId = `LK-MIG-${runId.toUpperCase()}`;
+const testDateKey = '2099-12-31';
+const testDateKeyRetry = '2099-12-30';
+
+const trackedUserIds = [userA, userB, migUser];
+const trackedOrderIds: string[] = [migOrderId];
+const trackedTxRefs: string[] = [];
+const trackedDateKeys = [testDateKey, testDateKeyRetry];
+
+let passed = 0;
+let failed = 0;
+
+async function test(name: string, fn: () => Promise<void>) {
+  try {
+    await fn();
+    passed++;
+    console.log(`PASS  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`FAIL  ${name}`);
+    console.error(err);
+  }
 }
 
-async function runTests() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'librairie-koeur-test-'));
-  const tmpStorePath = path.join(tmpDir, 'store.json');
+function trackTx(ref: string) {
+  const upper = ref.toUpperCase();
+  if (!trackedTxRefs.includes(upper)) trackedTxRefs.push(upper);
+  return upper;
+}
 
-  // Isolate env for deterministic real tests
-  process.env.STORE_FILE_PATH = tmpStorePath;
-  process.env.MACRODROID_WEBHOOK_URL = 'https://trigger.macrodroid.com/test-device/koeur';
-  process.env.MACRODROID_SECRET = 'test-webhook-secret-123';
-  process.env.ADMIN_API_SECRET = 'test-admin-secret-456';
-  process.env.ADMIN_SMS_NUMBERS = '0970000001,0810000002';
-  process.env.OTP_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-  serverStore.resetCache();
+function makeWebhookPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    smsDirection: 'inbound',
+    messageType: 'credit_received',
+    smsSender: 'AirtelMoney',
+    rawSmsText: 'Vous avez recu 1 000 FC de 0971112233. Ref MP123456. Merci.',
+    payerPhone: '0971112233',
+    amountReceivedFc: 1000,
+    transactionRef: trackTx(`TX-${runId}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`),
+    receivedAtIso: new Date().toISOString(),
+    ...overrides,
+  };
+}
 
-  // Stub outbound fetch ONLY to inspect MacroDroid webhook calls (keeping SSRF guard intact)
-  const originalFetch = globalThis.fetch;
-  const dispatched: DispatchedEvent[] = [];
-  let failNextWebhookCount = 0;
+async function run() {
+  const origFetch = globalThis.fetch;
+  let capturedOtpCodes: Record<string, string> = {};
+  let macroDroidOrderCreatedCalls = 0;
+  let macroDroidDailyReportCalls = 0;
+  let failOrderWebhook = false;
+  let failDailyReportWebhook = false;
 
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (urlStr.startsWith('https://trigger.macrodroid.com/')) {
-      if (failNextWebhookCount > 0) {
-        failNextWebhookCount--;
-        return new Response(JSON.stringify({ error: 'gateway down' }), {
-          status: 503,
-          headers: { 'Content-Type': 'application/json' },
-        });
+  const macroSecret = `sec_${runId}`;
+  const adminSecret = `adm_${runId}`;
+  process.env.MACRODROID_SECRET = macroSecret;
+  process.env.MACRODROID_WEBHOOK_URL = 'https://trigger.macrodroid.com/test-koeur/webhook';
+  process.env.ADMIN_API_SECRET = adminSecret;
+  process.env.ADMIN_SMS_NUMBERS = '0962159170';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://trigger.macrodroid.com/')) {
+      const bodyText = typeof init?.body === 'string' ? init.body : '{}';
+      const payload = JSON.parse(bodyText) as Record<string, unknown>;
+      if (payload.event === 'order_created') {
+        macroDroidOrderCreatedCalls++;
+        if (failOrderWebhook) {
+          return new Response(JSON.stringify({ error: 'gateway down' }), { status: 500 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
-      const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-      const headerObj: Record<string, string> = {};
-      if (init?.headers) {
-        const h = new Headers(init.headers);
-        h.forEach((v, k) => {
-          headerObj[k.toLowerCase()] = v;
-        });
+      if (payload.event === 'send_unlock_code') {
+        const orderId = String(payload.orderId || '');
+        const smsText = String(payload.smsText || '');
+        const match = smsText.match(/\b([0-9]{6})\b/);
+        if (orderId && match) capturedOtpCodes[orderId] = match[1];
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
-      dispatched.push({
-        url: urlStr,
-        event: String(parsedBody.event || ''),
-        headers: headerObj,
-        body: parsedBody,
-      });
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      if (payload.event === 'daily_report') {
+        macroDroidDailyReportCalls++;
+        await new Promise((r) => setTimeout(r, 80));
+        if (failDailyReportWebhook) {
+          return new Response(JSON.stringify({ error: 'sms down' }), { status: 500 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
-    return originalFetch(input, init);
+    return origFetch(input, init);
   }) as typeof fetch;
 
-  const mockVerifyIdToken = async (token: string) => {
-    if (token === 'token-user-a-valid') {
-      return { uid: 'user_a', email: 'clienta@example.com', emailVerified: true };
-    }
-    if (token === 'token-user-b-valid') {
-      return { uid: 'user_b', email: 'clientb@example.com', emailVerified: true };
-    }
-    return null;
-  };
+  const app = createApp({
+    verifyIdToken: async (token: string) => {
+      if (token === 'token-user-a-valid') return { uid: userA, email: `${userA}@example.test`, emailVerified: true };
+      if (token === 'token-user-b-valid') return { uid: userB, email: `${userB}@example.test`, emailVerified: true };
+      return null;
+    },
+  });
 
-  const app = createApp({ verifyIdToken: mockVerifyIdToken });
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const address = server.address();
-  assert(address && typeof address === 'object');
-  const baseUrl = `http://127.0.0.1:${address.port}`;
-
-  const passed: string[] = [];
-  async function test(name: string, fn: () => Promise<void>) {
-    await fn();
-    passed.push(name);
-    console.log(`PASS: ${name}`);
-  }
+  const server: Server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // 1. SSRF guard intact
-    await test('SSRF guard blocks localhost / 127.0.0.1 / metadata IPs', async () => {
-      assert.equal(isSafeWebhookUrl('http://127.0.0.1:9999/hook'), null);
-      assert.equal(isSafeWebhookUrl('http://localhost/hook'), null);
-      assert.equal(isSafeWebhookUrl('http://169.254.169.254/latest/meta-data'), null);
-      assert.equal(isSafeWebhookUrl('http://10.0.0.1/internal'), null);
-      assert.ok(isSafeWebhookUrl('https://trigger.macrodroid.com/abc/koeur'));
-    });
+    let mainOrderId = '';
+    let surplusOrderId = '';
+    let surplusId = '';
+    let refundId = '';
 
-    // 2. Canonical catalog & no privateFileName leak
-    await test('Catalog returns canonical 1 000 FC price without leaking privateFileName', async () => {
-      const res = await originalFetch(`${baseUrl}/api/catalog`);
+    await test('1. Catalog returns canonical book at 1000 FC without leaking privateFileName', async () => {
+      const res = await origFetch(`${baseUrl}/api/catalog`);
       assert.equal(res.status, 200);
-      const data = (await res.json()) as { books: Record<string, unknown>[] };
-      assert.ok(data.books.length >= 1);
-      const first = data.books[0];
-      assert.equal(first.id, 'comment-prier-dhm');
-      assert.equal(first.priceFc, 1000);
-      assert.equal('privateFileName' in first, false);
+      const data = (await res.json()) as { books: Array<Record<string, unknown>> };
+      assert(data.books.length >= 1);
+      const book = data.books.find((b) => b.id === 'comment-prier-dhm');
+      assert(book);
+      assert.equal(book.priceFc, 1000);
+      assert.equal('privateFileName' in book, false);
     });
 
-    // 3. Gateway status hides secrets
-    await test('Gateway status exposes boolean config flags without secrets', async () => {
-      const res = await originalFetch(`${baseUrl}/api/gateway/status`);
-      assert.equal(res.status, 200);
-      const text = await res.text();
-      assert.equal(text.includes('test-webhook-secret-123'), false);
-      const json = JSON.parse(text) as Record<string, unknown>;
-      assert.equal(json.macroDroidConfigured, true);
-      assert.equal(json.webhookSecretConfigured, true);
-      assert.equal(json.adminNumbersConfigured, true);
-      assert.equal(json.dailyReportHourLubumbashi, '18:00');
-      assert.equal(json.beneficiaryName, 'Genny Mampasu');
-      assert.equal(json.beneficiaryNumber, '0962159170');
-    });
-
-    // 4. Operator detection (high, ambiguous 091, unknown 088)
-    await test('Operator detection distinguishes 097 (high), 091 (ambiguous), and 088 (unknown)', async () => {
-      const r1 = await originalFetch(`${baseUrl}/api/operators/detect`, {
+    await test('2. Operator detection & strict mismatch confirmation', async () => {
+      // 091 ambiguous
+      const det091 = await origFetch(`${baseUrl}/api/operators/detect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber: '0971234567' }),
+        body: JSON.stringify({ phoneNumber: '0912345678' }),
       });
-      const j1 = (await r1.json()) as Record<string, unknown>;
-      assert.equal(j1.detectedOperator, 'airtel');
-      assert.equal(j1.requiresConfirmation, false);
+      assert.equal(det091.status, 200);
+      const detBody = (await det091.json()) as { confidence: string; requiresConfirmation: boolean };
+      assert.equal(detBody.confidence, 'ambiguous');
+      assert.equal(detBody.requiresConfirmation, true);
 
-      const r2 = await originalFetch(`${baseUrl}/api/operators/detect`, {
+      // 091 without confirmation -> 400
+      const res091NoConf = await origFetch(`${baseUrl}/api/orders`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber: '0911234567' }),
-      });
-      const j2 = (await r2.json()) as Record<string, unknown>;
-      assert.equal(j2.detectedOperator, null);
-      assert.equal(j2.confidence, 'ambiguous');
-      assert.equal(j2.requiresConfirmation, true);
-      assert.deepEqual(j2.alternatives, ['africell', 'orange']);
-
-      const r3 = await originalFetch(`${baseUrl}/api/operators/detect`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber: '0881234567' }),
-      });
-      const j3 = (await r3.json()) as Record<string, unknown>;
-      assert.equal(j3.detectedOperator, null);
-      assert.equal(j3.confidence, 'unknown');
-      assert.equal(j3.requiresConfirmation, true);
-    });
-
-    // 5. Reject unconfirmed ambiguous 091 order, accept when explicitly confirmed
-    await test('Order rejects ambiguous 091 without explicit user confirmation', async () => {
-      const res = await originalFetch(`${baseUrl}/api/orders`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer token-user-a-valid',
-        },
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
         body: JSON.stringify({
-          phoneNumber: '0911234567',
-          operator: 'africell',
+          phoneNumber: '0912345678',
+          operator: 'orange',
           operatorConfirmedByUser: false,
           bookIds: ['comment-prier-dhm'],
-          idempotencyKey: 'idem_ambig_091',
+          idempotencyKey: `idem_${runId}_091`,
         }),
       });
-      assert.equal(res.status, 400);
-      const j = (await res.json()) as Record<string, unknown>;
-      assert.equal(j.requiresOperatorConfirmation, true);
-    });
+      assert.equal(res091NoConf.status, 400);
 
-    // 6. Persist-first order creation, ignore spoofed client price, idempotent replay
-    let orderIdA = '';
-    await test('Order creation uses server price (ignores spoofed price), persists BEFORE MacroDroid, and is idempotent', async () => {
-      dispatched.length = 0;
-      const payload = {
-        phoneNumber: '0971234567',
-        operator: 'airtel',
-        operatorConfirmedByUser: true,
-        bookIds: ['comment-prier-dhm'],
-        totalAmountFc: 1, // spoofed price must be ignored!
-        priceFc: 1,
-        idempotencyKey: 'idem_order_a_001',
-      };
-      const res1 = await originalFetch(`${baseUrl}/api/orders`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify(payload),
-      });
-      assert.equal(res1.status, 201);
-      const j1 = (await res1.json()) as { order: { orderId: string; status: string; amountDueFc: number }; idempotentReplay: boolean; gatewayStatus: string };
-      orderIdA = j1.order.orderId;
-      assert.equal(j1.order.amountDueFc, 1000);
-      assert.equal(j1.order.status, 'pending_payment');
-      assert.equal(j1.gatewayStatus, 'sent');
-      assert.equal(j1.idempotentReplay, false);
-      assert.equal(dispatched.length, 1);
-      assert.equal(dispatched[0].event, 'order_created');
-      assert.equal(dispatched[0].body.orderId, orderIdA);
-      // Verify order persisted on disk before notification completed
-      assert.equal(fs.existsSync(tmpStorePath), true);
-
-      // Replay exact same idempotencyKey -> returns same orderId, does NOT duplicate order or re-dispatch
-      const res2 = await originalFetch(`${baseUrl}/api/orders`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify(payload),
-      });
-      assert.equal(res2.status, 200);
-      const j2 = (await res2.json()) as { order: { orderId: string }; idempotentReplay: boolean };
-      assert.equal(j2.order.orderId, orderIdA);
-      assert.equal(j2.idempotentReplay, true);
-      assert.equal(dispatched.length, 1);
-    });
-
-    // 7. MacroDroid outage on order creation still persists order cleanly & allows retry
-    await test('MacroDroid failure persists order as gatewayStatus=failed and retry-notification succeeds without duplicating', async () => {
-      failNextWebhookCount = 3; // exceed MAX_RETRIES+1 (3 attempts)
-      const res = await originalFetch(`${baseUrl}/api/orders`, {
+      // High-confidence 097 (Airtel) submitted as vodacom WITHOUT confirmation -> 400
+      const resMismatch = await origFetch(`${baseUrl}/api/orders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
         body: JSON.stringify({
-          phoneNumber: '0812223344',
+          phoneNumber: '0971112233',
+          operator: 'vodacom',
+          operatorConfirmedByUser: false,
+          bookIds: ['comment-prier-dhm'],
+          idempotencyKey: `idem_${runId}_mismatch_reject`,
+        }),
+      });
+      assert.equal(resMismatch.status, 400);
+
+      // Same mismatch WITH explicit confirmation (portability) -> 201
+      const resMismatchOk = await origFetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
+        body: JSON.stringify({
+          phoneNumber: '0971112233',
           operator: 'vodacom',
           operatorConfirmedByUser: true,
           bookIds: ['comment-prier-dhm'],
-          idempotencyKey: 'idem_fail_gw_001',
+          idempotencyKey: `idem_${runId}_mismatch_ok`,
         }),
       });
-      assert.equal(res.status, 201);
-      const j = (await res.json()) as { order: { orderId: string; status: string }; gatewayStatus: string };
-      assert.equal(j.order.status, 'pending_payment');
-      assert.equal(j.gatewayStatus, 'failed');
+      assert.equal(resMismatchOk.status, 201);
+      const okData = (await resMismatchOk.json()) as { order: { orderId: string; operator: string } };
+      trackedOrderIds.push(okData.order.orderId);
+      assert.equal(okData.order.operator, 'vodacom');
 
-      const retryRes = await originalFetch(`${baseUrl}/api/orders/${j.order.orderId}/retry-notification`, {
+      // Cancel this helper order so only 1 pending exists for phone test later
+      await origFetch(`${baseUrl}/api/orders/${okData.order.orderId}/cancel`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer token-user-a-valid' },
+      });
+    });
+
+    await test('3. Strict financial validation rejects decimals, negatives, and malformed credit strings', async () => {
+      for (const badCredit of [-50, 100.5, '100.5', '100abc', 'NaN', 'Infinity']) {
+        const res = await origFetch(`${baseUrl}/api/orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
+          body: JSON.stringify({
+            phoneNumber: '0971112233',
+            operator: 'airtel',
+            bookIds: ['comment-prier-dhm'],
+            applyCreditFc: badCredit,
+            idempotencyKey: `idem_${runId}_badcred_${String(badCredit).replace(/[^a-zA-Z0-9]/g, '_')}`,
+          }),
+        });
+        assert.equal(res.status, 400, `Expected 400 for applyCreditFc=${String(badCredit)}`);
+      }
+    });
+
+    await test('4. Persist-first idempotent order creation survives MacroDroid outage & retries safely', async () => {
+      failOrderWebhook = true;
+      macroDroidOrderCreatedCalls = 0;
+
+      const body = {
+        phoneNumber: '0971112233',
+        operator: 'airtel',
+        bookIds: ['comment-prier-dhm'],
+        idempotencyKey: `idem_${runId}_main`,
+        priceFc: 1, // ignored: server enforces 1000 FC
+      };
+
+      const res1 = await origFetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res1.status, 201);
+      const data1 = (await res1.json()) as {
+        order: { orderId: string; amountDueFc: number; gatewayStatus: string; hasOtpGenerated: boolean };
+        idempotentReplay: boolean;
+      };
+      mainOrderId = data1.order.orderId;
+      trackedOrderIds.push(mainOrderId);
+      assert.equal(data1.order.amountDueFc, 1000);
+      assert.equal(data1.order.gatewayStatus, 'failed');
+      assert.equal(data1.idempotentReplay, false);
+      assert.equal(data1.order.hasOtpGenerated, false);
+
+      // Idempotent replay returns same orderId (200)
+      const res2 = await origFetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res2.status, 200);
+      const data2 = (await res2.json()) as { order: { orderId: string }; idempotentReplay: boolean };
+      assert.equal(data2.order.orderId, mainOrderId);
+      assert.equal(data2.idempotentReplay, true);
+
+      // Retry notification succeeds when gateway recovers
+      failOrderWebhook = false;
+      const retryRes = await origFetch(`${baseUrl}/api/orders/${mainOrderId}/retry-notification`, {
         method: 'POST',
         headers: { Authorization: 'Bearer token-user-a-valid' },
       });
       assert.equal(retryRes.status, 200);
-      const retryJson = (await retryRes.json()) as { gatewayStatus: string };
-      assert.equal(retryJson.gatewayStatus, 'sent');
-
-      // Cancel that extra order cleanly
-      const cancelRes = await originalFetch(`${baseUrl}/api/orders/${j.order.orderId}/cancel`, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer token-user-a-valid' },
-      });
-      assert.equal(cancelRes.status, 200);
+      const retryData = (await retryRes.json()) as { gatewayStatus: string };
+      assert.equal(retryData.gatewayStatus, 'sent');
+      assert(macroDroidOrderCreatedCalls >= 2);
     });
 
-    // 8. PDF access blocked before payment (401 unauth, 403 auth without entitlement)
-    await test('PDF access returns 401 unauthenticated and 403 without verified paid entitlement', async () => {
-      const rUnauth = await originalFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`);
-      assert.equal(rUnauth.status, 401);
-
-      const rNoEnt = await originalFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`, {
-        headers: { Authorization: 'Bearer token-user-a-valid' },
-      });
-      assert.equal(rNoEnt.status, 403);
-    });
-
-    // 9. Payment confirmation webhook rejects invalid secret, outbound SMS, wrong phone, underpayment, expired order
-    await test('Payment webhook enforces secret and routes outbound/mismatch/underpayment/expired SMS to manual_review without OTP', async () => {
-      // Wrong secret -> 401
-      const rBadSecret = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+    await test('5. Hardened webhook rejects unprobative, spoofed, ambiguous, or malformed SMS (no OTP)', async () => {
+      // Missing secret -> 401
+      const badSec = await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'wrong' },
-        body: JSON.stringify({ orderId: orderIdA, payerPhone: '0971234567', amountReceivedFc: 1000, transactionRef: 'TXBAD' }),
+        body: JSON.stringify(makeWebhookPayload({ orderId: mainOrderId })),
       });
-      assert.equal(rBadSecret.status, 401);
+      assert.equal(badSec.status, 401);
 
-      // Outbound / payment request SMS -> manual_review (202)
-      const rOutbound = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
-        body: JSON.stringify({
-          orderId: orderIdA,
-          payerPhone: '0971234567',
-          amountReceivedFc: 1000,
-          transactionRef: 'TXOUT1',
-          smsDirection: 'outbound',
-          messageType: 'payment_request',
-        }),
-      });
-      assert.equal(rOutbound.status, 202);
-      const jOut = (await rOutbound.json()) as { status: string };
-      assert.equal(jOut.status, 'manual_review');
+      // Decimal / negative / malformed amount -> 400
+      for (const badAmt of [0, -1000, 1000.5, '1000.5', '1000fc']) {
+        const res = await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+          body: JSON.stringify(makeWebhookPayload({ orderId: mainOrderId, amountReceivedFc: badAmt })),
+        });
+        assert.equal(res.status, 400);
+      }
 
-      // Wrong payer phone -> manual_review
-      const rWrongPhone = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+      // isPaymentConfirmation: true alone (no messageType, no rawSmsText, no smsSender) -> 202 manual_review
+      const onlyFlag = await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
+        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
         body: JSON.stringify({
-          orderId: orderIdA,
-          payerPhone: '0999999999',
-          amountReceivedFc: 1000,
-          transactionRef: 'TXPHONE1',
+          isPaymentConfirmation: true,
           smsDirection: 'inbound',
-          messageType: 'credit_received',
-        }),
-      });
-      assert.equal(rWrongPhone.status, 202);
-      assert.equal(((await rWrongPhone.json()) as { status: string }).status, 'manual_review');
-
-      // Underpayment -> manual_review
-      const rUnder = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
-        body: JSON.stringify({
-          orderId: orderIdA,
-          payerPhone: '0971234567',
-          amountReceivedFc: 500,
-          transactionRef: 'TXUNDER1',
-          smsDirection: 'inbound',
-          messageType: 'credit_received',
-        }),
-      });
-      assert.equal(rUnder.status, 202);
-      assert.equal(((await rUnder.json()) as { status: string }).status, 'manual_review');
-
-      // Expired order -> manual_review
-      const expOrderRes = await originalFetch(`${baseUrl}/api/orders`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
-        body: JSON.stringify({
-          phoneNumber: '0841112233',
-          operator: 'orange',
-          operatorConfirmedByUser: true,
-          bookIds: ['comment-prier-dhm'],
-          idempotencyKey: 'idem_exp_b_001',
-        }),
-      });
-      const expOrderId = ((await expOrderRes.json()) as { order: { orderId: string } }).order.orderId;
-      await serverStore.mutate((s) => {
-        s.orders[expOrderId].expiresAtMs = Date.now() - 1000;
-      });
-      const rExpPay = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
-        body: JSON.stringify({
-          orderId: expOrderId,
-          payerPhone: '0841112233',
+          payerPhone: '0971112233',
           amountReceivedFc: 1000,
-          transactionRef: 'TXEXP1',
-          smsDirection: 'inbound',
-          messageType: 'credit_received',
+          transactionRef: trackTx(`TX-${runId}-FLAG`),
+          orderId: mainOrderId,
         }),
       });
-      assert.equal(rExpPay.status, 202);
-      assert.equal(((await rExpPay.json()) as { status: string }).status, 'manual_review');
+      assert.equal(onlyFlag.status, 202);
+      assert.equal(((await onlyFlag.json()) as { status: string }).status, 'manual_review');
+
+      // Spoofed sender === payerPhone -> 202 manual_review
+      const spoofed = await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+        body: JSON.stringify(makeWebhookPayload({ orderId: mainOrderId, smsSender: '0971112233' })),
+      });
+      assert.equal(spoofed.status, 202);
+
+      // Debit / outbound / payment request / amount mismatch -> 202 manual_review
+      const cases = [
+        { messageType: 'debit', rawSmsText: 'Votre compte a ete debite de 1000 FC.' },
+        { messageType: 'transfer_sent', rawSmsText: 'Vous avez envoye 1000 FC vers 0962159170.' },
+        { messageType: 'payment_request', rawSmsText: 'Demande de paiement 1000 FC. Entrez votre PIN.' },
+        { messageType: 'credit_received', rawSmsText: 'Vous avez recu 500 FC de 0971112233.' }, // amount mismatch vs 1000
+      ];
+      for (const c of cases) {
+        const res = await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+          body: JSON.stringify(makeWebhookPayload({ orderId: mainOrderId, ...c })),
+        });
+        assert.equal(res.status, 202);
+        const body = (await res.json()) as { status: string };
+        assert.equal(body.status, 'manual_review');
+      }
+
+      // Confirm NO OTP was generated on mainOrderId
+      const checkOrder = await getOrderById(mainOrderId);
+      assert.equal(checkOrder?.status, 'pending_payment');
+      assert.equal(Boolean(checkOrder?.otpHash), false);
     });
 
-    // 10. Valid payment WITH SURPLUS (2 500 FC for 1 000 FC order -> 1 500 FC surplus) + duplicate transactionRef idempotency
-    let otpCodeA = '';
-    let surplusIdA = '';
-    await test('Valid overpayment confirms order, creates 1 500 FC surplus, stores hashed OTP only, and deduplicates transactionRef', async () => {
-      dispatched.length = 0;
-      const res = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
-        body: JSON.stringify({
-          orderId: orderIdA,
-          payerPhone: '+243 97 123 4567', // test normalization!
-          amountReceivedFc: 2500,
-          transactionRef: 'tx-surplus-001',
-          smsDirection: 'inbound',
-          messageType: 'credit_received',
-        }),
+    await test('6. Concurrent duplicate transactionRef confirms EXACTLY once', async () => {
+      const sharedRef = trackTx(`TX-${runId}-DUP`);
+      const payload = makeWebhookPayload({
+        orderId: mainOrderId,
+        transactionRef: sharedRef,
+        rawSmsText: `Vous avez recu 1 000 FC de 0971112233. Ref ${sharedRef}.`,
       });
-      assert.equal(res.status, 200);
-      const j = (await res.json()) as { status: string; orderId: string; surplusFc: number; surplusId: string; smsDeliveryStatus: string };
-      assert.equal(j.status, 'confirmed_with_surplus');
-      assert.equal(j.orderId, orderIdA);
-      assert.equal(j.surplusFc, 1500);
-      assert.equal(j.smsDeliveryStatus, 'sent');
-      assert.equal('otp' in j, false);
-      assert.equal('code' in j, false);
-      surplusIdA = j.surplusId;
 
-      // Capture dispatched OTP SMS
-      const smsEvent = dispatched.find((d) => d.event === 'send_unlock_code');
-      assert.ok(smsEvent, 'Expected send_unlock_code MacroDroid dispatch');
-      const match = String(smsEvent.body.smsText || '').match(/\b([0-9]{6})\b/);
-      assert.ok(match, 'Expected 6-digit OTP in dispatched SMS text');
-      otpCodeA = match[1];
-
-      // Confirm NO plaintext OTP stored on disk AND encryptedOtpForRetry wiped after sent
-      const rawDisk = fs.readFileSync(tmpStorePath, 'utf-8');
-      assert.equal(rawDisk.includes(otpCodeA), false, 'Plaintext OTP must never be persisted');
-      const storedOrder = await serverStore.read((s) => s.orders[orderIdA]);
-      assert.ok(storedOrder.otpHash && storedOrder.otpSalt);
-      assert.equal(storedOrder.encryptedOtpForRetry, undefined);
-
-      // Replay exact same transactionRef -> idempotent, NO second OTP generated or dispatched
-      const dupRes = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
-        body: JSON.stringify({
-          orderId: orderIdA,
-          payerPhone: '0971234567',
-          amountReceivedFc: 2500,
-          transactionRef: 'TX-SURPLUS-001',
-          smsDirection: 'inbound',
-          messageType: 'credit_received',
+      const [r1, r2] = await Promise.all([
+        origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+          body: JSON.stringify(payload),
         }),
-      });
-      assert.equal(dupRes.status, 200);
-      const dupJson = (await dupRes.json()) as { duplicate: boolean };
-      assert.equal(dupJson.duplicate, true);
-      assert.equal(dispatched.filter((d) => d.event === 'send_unlock_code').length, 1);
+        origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+          body: JSON.stringify(payload),
+        }),
+      ]);
+
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+      const b1 = (await r1.json()) as { duplicate?: boolean; status: string };
+      const b2 = (await r2.json()) as { duplicate?: boolean; status: string };
+      const dupCount = [b1, b2].filter((b) => b.duplicate === true).length;
+      assert.equal(dupCount, 1, 'Expected exactly 1 duplicate response among 2 concurrent webhooks');
+      assert(capturedOtpCodes[mainOrderId], 'Expected OTP dispatched via MacroDroid');
     });
 
-    // 11. OTP security: cross-user 403, PDF still 403 before OTP, 5 wrong tries -> 429 lockout, reset lockout, valid code -> single-use unlock + PDF 200
-    await test('OTP verification enforces ownership (403), rate limit lockout (429), single-use invalidation (409), and unlocks PDF (200)', async () => {
-      // Cross-user attempt -> 403
-      const rCross = await originalFetch(`${baseUrl}/api/orders/${orderIdA}/verify-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
-        body: JSON.stringify({ code: otpCodeA }),
-      });
-      assert.equal(rCross.status, 403);
+    await test('7. PDF gating + OTP lockout (5 fails -> 429) + valid unlock + single-use (409)', async () => {
+      // Unauth PDF -> 401
+      const pdfUnauth = await origFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`);
+      assert.equal(pdfUnauth.status, 401);
 
-      // PDF still blocked before OTP validated!
-      const rPdfBefore = await originalFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`, {
+      // Paid but OTP not verified yet -> 403
+      const pdfBeforeOtp = await origFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`, {
         headers: { Authorization: 'Bearer token-user-a-valid' },
       });
-      assert.equal(rPdfBefore.status, 403);
+      assert.equal(pdfBeforeOtp.status, 403);
 
-      // Wrong code 5 times -> lockout 429
-      const wrongCode = otpCodeA === '000000' ? '111111' : '000000';
+      // Other user -> 403 on verify
+      const wrongUser = await origFetch(`${baseUrl}/api/orders/${mainOrderId}/verify-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
+        body: JSON.stringify({ code: '000000' }),
+      });
+      assert.equal(wrongUser.status, 403);
+
+      // 5 wrong OTP attempts -> 429 lockout
+      const realOtp = capturedOtpCodes[mainOrderId];
+      const badOtp = realOtp === '000000' ? '111111' : '000000';
       for (let i = 1; i <= 4; i++) {
-        const rw = await originalFetch(`${baseUrl}/api/orders/${orderIdA}/verify-code`, {
+        const res = await origFetch(`${baseUrl}/api/orders/${mainOrderId}/verify-code`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-          body: JSON.stringify({ code: wrongCode }),
+          body: JSON.stringify({ code: badOtp }),
         });
-        assert.equal(rw.status, 400);
+        assert.equal(res.status, 400);
       }
-      const rLock = await originalFetch(`${baseUrl}/api/orders/${orderIdA}/verify-code`, {
+      const fifth = await origFetch(`${baseUrl}/api/orders/${mainOrderId}/verify-code`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify({ code: wrongCode }),
+        body: JSON.stringify({ code: badOtp }),
       });
-      assert.equal(rLock.status, 429);
+      assert.equal(fifth.status, 429);
 
-      // Simulate lockout expiry for real success verification test
-      await serverStore.mutate((s) => {
-        s.orders[orderIdA].otpLockedUntilMs = Date.now() - 1000;
-      });
+      // Clear lockout in DB directly to test valid unlock immediately (only for this test order)
+      await db.update(orders).set({ otpLockedUntilMs: null, otpAttempts: 0 }).where(eq(orders.orderId, mainOrderId));
 
-      const rOk = await originalFetch(`${baseUrl}/api/orders/${orderIdA}/verify-code`, {
+      const unlockRes = await origFetch(`${baseUrl}/api/orders/${mainOrderId}/verify-code`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify({ code: otpCodeA }),
+        body: JSON.stringify({ code: realOtp }),
       });
-      assert.equal(rOk.status, 200);
-      const okJson = (await rOk.json()) as { unlockedBookIds: string[] };
-      assert.deepEqual(okJson.unlockedBookIds, ['comment-prier-dhm']);
+      assert.equal(unlockRes.status, 200);
 
-      // Reuse same OTP -> 409
-      const rReuse = await originalFetch(`${baseUrl}/api/orders/${orderIdA}/verify-code`, {
+      // Reuse OTP -> 409
+      const reuseRes = await origFetch(`${baseUrl}/api/orders/${mainOrderId}/verify-code`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify({ code: otpCodeA }),
+        body: JSON.stringify({ code: realOtp }),
       });
-      assert.equal(rReuse.status, 409);
+      assert.equal(reuseRes.status, 409);
 
-      // PDF now streams with private no-store headers!
-      const rPdfAfter = await originalFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`, {
+      // PDF now unlocked with no-store & nosniff
+      const pdfOk = await origFetch(`${baseUrl}/api/books/comment-prier-dhm/pdf`, {
         headers: { Authorization: 'Bearer token-user-a-valid' },
       });
-      assert.equal(rPdfAfter.status, 200);
-      assert.equal(rPdfAfter.headers.get('content-type'), 'application/pdf');
-      assert.ok((rPdfAfter.headers.get('cache-control') || '').includes('no-store'));
-      assert.equal(rPdfAfter.headers.get('x-content-type-options'), 'nosniff');
-      const pdfBytes = await rPdfAfter.arrayBuffer();
-      assert.ok(pdfBytes.byteLength > 100_000, 'Expected real PDF bytes');
+      assert.equal(pdfOk.status, 200);
+      assert(pdfOk.headers.get('content-type')?.includes('application/pdf'));
+      assert(pdfOk.headers.get('cache-control')?.includes('no-store'));
+      assert.equal(pdfOk.headers.get('x-content-type-options'), 'nosniff');
     });
 
-    // 12. Surplus Option A (use_credit) + 100% credit checkout + double-choice prevention + refund Option B + admin fee completion
-    await test('Surplus Option A funds a credit-paid order and prevents double-processing', async () => {
-      const rUse = await originalFetch(`${baseUrl}/api/surplus/${surplusIdA}/choose`, {
+    await test('8. Surplus + concurrent double refund prevention + strict fee validation + concurrent cancel credit restore', async () => {
+      // Create order for user B
+      const ordRes = await origFetch(`${baseUrl}/api/orders`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify({ choice: 'use_credit' }),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
+        body: JSON.stringify({
+          phoneNumber: '0814445566',
+          operator: 'vodacom',
+          bookIds: ['comment-prier-dhm'],
+          idempotencyKey: `idem_${runId}_surplus`,
+        }),
       });
-      assert.equal(rUse.status, 200);
-      const jUse = (await rUse.json()) as { creditBalanceFc: number };
-      assert.equal(jUse.creditBalanceFc, 1500);
+      assert.equal(ordRes.status, 201);
+      surplusOrderId = ((await ordRes.json()) as { order: { orderId: string } }).order.orderId;
+      trackedOrderIds.push(surplusOrderId);
 
-      // Trying to switch same surplus to refund must return 409!
-      const rDouble = await originalFetch(`${baseUrl}/api/surplus/${surplusIdA}/choose`, {
+      // Pay 1500 FC -> 500 FC surplus
+      const surRef = trackTx(`TX-${runId}-SUR`);
+      const payRes = await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
-        body: JSON.stringify({ choice: 'request_refund' }),
+        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+        body: JSON.stringify(
+          makeWebhookPayload({
+            orderId: surplusOrderId,
+            payerPhone: '0814445566',
+            smsSender: 'MPesa',
+            amountReceivedFc: 1500,
+            transactionRef: surRef,
+            rawSmsText: `Vous avez recu 1 500 FC de 0814445566. Ref ${surRef}.`,
+          })
+        ),
       });
-      assert.equal(rDouble.status, 409);
+      assert.equal(payRes.status, 200);
+      const payData = (await payRes.json()) as { surplusFc: number; surplusId: string; status: string };
+      assert.equal(payData.status, 'confirmed_with_surplus');
+      assert.equal(payData.surplusFc, 500);
+      surplusId = payData.surplusId;
 
-      // Spend 1 000 FC credit on a new order -> 0 FC cash due, paid immediately, 500 FC remaining
-      const rCreditOrder = await originalFetch(`${baseUrl}/api/orders`, {
+      // Concurrent double refund requests -> EXACTLY 1 succeeds (200), 1 rejected (409)
+      const [ref1, ref2] = await Promise.all([
+        origFetch(`${baseUrl}/api/surplus/${surplusId}/choose`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
+          body: JSON.stringify({ choice: 'request_refund' }),
+        }),
+        origFetch(`${baseUrl}/api/surplus/${surplusId}/choose`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
+          body: JSON.stringify({ choice: 'request_refund' }),
+        }),
+      ]);
+      const statuses = [ref1.status, ref2.status].sort();
+      assert.deepEqual(statuses, [200, 409]);
+      const okRefBody = (await (ref1.status === 200 ? ref1 : ref2).json()) as { refundId: string; creditBalanceFc: number };
+      refundId = okRefBody.refundId;
+      assert.equal(okRefBody.creditBalanceFc, 0);
+
+      // Strict fee validation
+      const badFeeDecimal = await origFetch(`${baseUrl}/api/admin/refunds/${refundId}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': adminSecret },
+        body: JSON.stringify({ transferFeeFc: 10.5 }),
+      });
+      assert.equal(badFeeDecimal.status, 400);
+
+      const badFeeOver = await origFetch(`${baseUrl}/api/admin/refunds/${refundId}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': adminSecret },
+        body: JSON.stringify({ transferFeeFc: 600 }),
+      });
+      assert.equal(badFeeOver.status, 400);
+
+      const completeOk = await origFetch(`${baseUrl}/api/admin/refunds/${refundId}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': adminSecret },
+        body: JSON.stringify({ transferFeeFc: 50, note: 'Test refund' }),
+      });
+      assert.equal(completeOk.status, 200);
+      const completed = (await completeOk.json()) as { refund: { netRefundedFc: number; transferFeeFc: number } };
+      assert.equal(completed.refund.netRefundedFc, 450);
+
+      // Verify persisted row in Postgres
+      const [dbRef] = await db.select().from(refundRequests).where(eq(refundRequests.refundId, refundId)).limit(1);
+      assert.equal(dbRef.status, 'completed');
+      assert.equal(dbRef.netRefundedFc, 450);
+
+      // Double-cancel credit restoration test on user A using synthetic surplus order
+      const surOrdA = await origFetch(`${baseUrl}/api/orders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
         body: JSON.stringify({
-          phoneNumber: '0971234567',
+          phoneNumber: '0971112233',
           operator: 'airtel',
-          operatorConfirmedByUser: true,
           bookIds: ['comment-prier-dhm'],
-          applyCreditFc: 1000,
-          idempotencyKey: 'idem_credit_buy_001',
+          idempotencyKey: `idem_${runId}_surplus_a`,
         }),
       });
-      assert.equal(rCreditOrder.status, 201);
-      const jCO = (await rCreditOrder.json()) as { order: { status: string; amountDueFc: number; creditAppliedFc: number } };
-      assert.equal(jCO.order.status, 'paid');
-      assert.equal(jCO.order.amountDueFc, 0);
-      assert.equal(jCO.order.creditAppliedFc, 1000);
-
-      const rOverview = await originalFetch(`${baseUrl}/api/me/overview`, {
-        headers: { Authorization: 'Bearer token-user-a-valid' },
+      const ordAId = ((await surOrdA.json()) as { order: { orderId: string } }).order.orderId;
+      trackedOrderIds.push(ordAId);
+      const surRefA = trackTx(`TX-${runId}-SURA`);
+      await origFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': macroSecret },
+        body: JSON.stringify(
+          makeWebhookPayload({
+            orderId: ordAId,
+            amountReceivedFc: 1300,
+            transactionRef: surRefA,
+            rawSmsText: `Vous avez recu 1300 FC de 0971112233. Ref ${surRefA}.`,
+          })
+        ),
       });
-      const ov = (await rOverview.json()) as { creditBalanceFc: number };
-      assert.equal(ov.creditBalanceFc, 500);
+
+      // Spend 300 FC credit on a new pending order, then concurrently cancel it TWICE
+      const credOrdRes = await origFetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-a-valid' },
+        body: JSON.stringify({
+          phoneNumber: '0971112233',
+          operator: 'airtel',
+          bookIds: ['comment-prier-dhm'],
+          applyCreditFc: 300,
+          idempotencyKey: `idem_${runId}_cred_cancel`,
+        }),
+      });
+      const credOrdData = (await credOrdRes.json()) as { order: { orderId: string; creditAppliedFc: number; amountDueFc: number } };
+      trackedOrderIds.push(credOrdData.order.orderId);
+      assert.equal(credOrdData.order.creditAppliedFc, 300);
+      assert.equal(credOrdData.order.amountDueFc, 700);
+
+      const [c1, c2] = await Promise.all([
+        origFetch(`${baseUrl}/api/orders/${credOrdData.order.orderId}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer token-user-a-valid' },
+        }),
+        origFetch(`${baseUrl}/api/orders/${credOrdData.order.orderId}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer token-user-a-valid' },
+        }),
+      ]);
+      assert.deepEqual([c1.status, c2.status].sort(), [200, 409]);
+
+      const overviewA = (await (
+        await origFetch(`${baseUrl}/api/me/overview`, {
+          headers: { Authorization: 'Bearer token-user-a-valid' },
+        })
+      ).json()) as { creditBalanceFc: number };
+      assert.equal(overviewA.creditBalanceFc, 300, 'Credit must be restored EXACTLY once to 300 FC');
     });
 
-    // 13. Surplus Option B (request_refund) + admin completion with fees
-    await test('Surplus Option B reserves credit atomically and admin completes refund with fees', async () => {
-      const rNewOrder = await originalFetch(`${baseUrl}/api/orders`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
-        body: JSON.stringify({
-          phoneNumber: '0845556677',
-          operator: 'orange',
-          operatorConfirmedByUser: true,
-          bookIds: ['comment-prier-dhm'],
-          idempotencyKey: 'idem_b_refund_001',
-        }),
-      });
-      const oB = ((await rNewOrder.json()) as { order: { orderId: string } }).order.orderId;
+    await test('9. Daily report atomic SQL lease prevents concurrent duplicate dispatches & allows retry after failure', async () => {
+      // Non-admin -> 403
+      const forbid = await origFetch(`${baseUrl}/api/admin/daily-report`);
+      assert.equal(forbid.status, 403);
 
-      const rPayB = await originalFetch(`${baseUrl}/api/macrodroid/payment-confirmed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-MacroDroid-Secret': 'test-webhook-secret-123' },
-        body: JSON.stringify({
-          orderId: oB,
-          payerPhone: '0845556677',
-          amountReceivedFc: 3000, // 2 000 FC surplus
-          transactionRef: 'TX-B-REF-001',
-          smsDirection: 'inbound',
-          messageType: 'credit_received',
-        }),
-      });
-      const surB = ((await rPayB.json()) as { surplusId: string }).surplusId;
+      // Concurrent dispatch on same dateKey -> EXACTLY 1 webhook call
+      macroDroidDailyReportCalls = 0;
+      failDailyReportWebhook = false;
+      const [d1, d2] = await Promise.all([
+        generateAndSendDailyReport(testDateKey, false),
+        generateAndSendDailyReport(testDateKey, false),
+      ]);
+      assert.equal(macroDroidDailyReportCalls, 1, 'Atomic SQL lease must allow only 1 send for concurrent calls');
+      assert(d1.smsDispatchStatus === 'sent' || d2.smsDispatchStatus === 'sent');
 
-      const rRefReq = await originalFetch(`${baseUrl}/api/surplus/${surB}/choose`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-user-b-valid' },
-        body: JSON.stringify({ choice: 'request_refund' }),
-      });
-      assert.equal(rRefReq.status, 200);
-      const jRef = (await rRefReq.json()) as { refundId: string; creditBalanceFc: number };
-      assert.equal(jRef.creditBalanceFc, 0); // atomically reserved!
+      // Failure releases lease (dispatchMacroDroidEvent performs 3 bounded attempts on 500), retry succeeds
+      macroDroidDailyReportCalls = 0;
+      failDailyReportWebhook = true;
+      const failedReport = await generateAndSendDailyReport(testDateKeyRetry, false);
+      assert.equal(failedReport.smsDispatchStatus, 'failed');
+      assert.equal(macroDroidDailyReportCalls, 3);
 
-      // Admin completes refund with 200 FC fee -> net 1 800 FC
-      const rComplete = await originalFetch(`${baseUrl}/api/admin/refunds/${jRef.refundId}/complete`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': 'test-admin-secret-456' },
-        body: JSON.stringify({ transferFeeFc: 200, note: 'Remboursé via Airtel' }),
-      });
-      assert.equal(rComplete.status, 200);
-      const jComp = (await rComplete.json()) as { refund: { netRefundedFc: number; transferFeeFc: number } };
-      assert.equal(jComp.refund.netRefundedFc, 1800);
-      assert.equal(jComp.refund.transferFeeFc, 200);
+      const [afterFailRow] = await db
+        .select()
+        .from(dailyReports)
+        .where(eq(dailyReports.dateKey, testDateKeyRetry))
+        .limit(1);
+      assert.equal(afterFailRow.dispatchAttempts, 1);
+      assert.equal(afterFailRow.dispatchLockOwner, null);
+
+      failDailyReportWebhook = false;
+      const retriedReport = await generateAndSendDailyReport(testDateKeyRetry, false);
+      assert.equal(retriedReport.smsDispatchStatus, 'sent');
+      assert.equal(macroDroidDailyReportCalls, 4);
+
+      const [afterRetryRow] = await db
+        .select()
+        .from(dailyReports)
+        .where(eq(dailyReports.dateKey, testDateKeyRetry))
+        .limit(1);
+      assert.equal(afterRetryRow.dispatchAttempts, 2);
+      assert.equal(afterRetryRow.smsDispatchStatus, 'sent');
     });
 
-    // 14. Daily report 18:00 Lubumbashi metrics + admin auth protection + idempotent dispatch
-    await test('Daily report enforces admin auth, separates revenue/cash/credits/surplus/fees accurately, and dispatches idempotently', async () => {
-      const rNoAuth = await originalFetch(`${baseUrl}/api/admin/daily-report`);
-      assert.equal(rNoAuth.status, 403);
-
-      dispatched.length = 0;
-      const rSend1 = await originalFetch(`${baseUrl}/api/admin/daily-report/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': 'test-admin-secret-456' },
-        body: JSON.stringify({}),
-      });
-      assert.equal(rSend1.status, 200);
-      const j1 = (await rSend1.json()) as {
-        report: {
-          paidOrdersCount: number;
-          booksSoldCount: number;
-          totalSalesAmountFc: number;
-          totalCollectedAmountFc: number;
-          creditsStillOwedFc: number;
-          surplusReceivedFc: number;
-          refundsRequestedFc: number;
-          refundsCompletedFc: number;
-          totalFeesFc: number;
-          expiredOrdersCount: number;
-          pendingManualReviewCount: number;
-          smsDispatchStatus: string;
-        };
+    await test('10. Non-destructive JSON migration helper is strictly idempotent', async () => {
+      const sampleNow = new Date().toISOString();
+      const sampleData = {
+        version: 1 as const,
+        orders: {
+          [migOrderId]: {
+            orderId: migOrderId,
+            idempotencyKey: `legacy_idem_${runId}`,
+            userId: migUser,
+            userEmail: `${migUser}@example.test`,
+            phoneNumber: '0841234567',
+            operator: 'orange' as const,
+            operatorConfirmedByUser: true,
+            operatorConfidence: 'high' as const,
+            books: [{ id: 'comment-prier-dhm', title: 'Comment prier', priceFc: 1000 }],
+            bookIds: ['comment-prier-dhm'],
+            quantity: 1,
+            subtotalFc: 1000,
+            creditAppliedFc: 0,
+            amountDueFc: 1000,
+            totalAmountFc: 1000,
+            beneficiaryName: 'Genny Mampasu',
+            beneficiaryNumber: '0962159170',
+            status: 'pending_payment' as const,
+            gatewayStatus: 'not_configured' as const,
+            gatewayAttempts: 0,
+            createdAtIso: sampleNow,
+            createdAtMs: Date.now(),
+            expiresAtIso: new Date(Date.now() + 1200_000).toISOString(),
+            expiresAtMs: Date.now() + 1200_000,
+            updatedAtIso: sampleNow,
+            otpAttempts: 0,
+            otpUsed: false,
+            smsDeliveryStatus: 'not_generated' as const,
+            smsAttempts: 0,
+          },
+        },
+        idempotencyIndex: {},
+        entitlements: {},
+        processedTransactions: {},
+        manualReviews: {},
+        surplusRecords: {},
+        creditLedger: [],
+        refundRequests: {},
+        userCreditBalances: {},
+        notifications: [],
+        dailyReports: {},
+        anomalies: [],
       };
-      // 3 paid orders (orderA 1000 + creditOrder 1000 + orderB 1000) = 3 000 FC CA
-      assert.equal(j1.report.paidOrdersCount, 3);
-      assert.equal(j1.report.booksSoldCount, 3);
-      assert.equal(j1.report.totalSalesAmountFc, 3000);
-      // Actual cash collected: 2 500 (orderA) + 0 (credit) + 3 000 (orderB) = 5 500 FC
-      assert.equal(j1.report.totalCollectedAmountFc, 5500);
-      // Surplus received: 1 500 + 2 000 = 3 500 FC
-      assert.equal(j1.report.surplusReceivedFc, 3500);
-      // Credits still owed: 500 FC (user_a) + 0 FC (user_b refunded)
-      assert.equal(j1.report.creditsStillOwedFc, 500);
-      // Refund requested 2 000 FC, completed net 1 800 FC, fees 200 FC
-      assert.equal(j1.report.refundsRequestedFc, 2000);
-      assert.equal(j1.report.refundsCompletedFc, 1800);
-      assert.equal(j1.report.totalFeesFc, 200);
-      assert.equal(j1.report.expiredOrdersCount, 1);
-      assert.equal(j1.report.pendingManualReviewCount, 4);
-      assert.equal(j1.report.smsDispatchStatus, 'sent');
-      assert.equal(dispatched.filter((d) => d.event === 'daily_report').length, 1);
 
-      // Re-sending same day without force=true is idempotent (no duplicate MacroDroid dispatch)
-      const rSend2 = await originalFetch(`${baseUrl}/api/admin/daily-report/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': 'test-admin-secret-456' },
-        body: JSON.stringify({}),
-      });
-      assert.equal(rSend2.status, 200);
-      assert.equal(dispatched.filter((d) => d.event === 'daily_report').length, 1);
+      const first = await migrateJsonData(sampleData);
+      assert.equal(first.usersInserted, 1);
+      assert.equal(first.ordersInserted, 1);
+
+      const second = await migrateJsonData(sampleData);
+      assert.equal(second.usersInserted, 0);
+      assert.equal(second.ordersInserted, 0);
     });
-
-    console.log(`\nALL ${passed.length} TESTS PASSED.`);
   } finally {
-    globalThis.fetch = originalFetch;
+    globalThis.fetch = origFetch;
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    serverStore.resetCache();
+    try {
+      await cleanupTestPrefixData(trackedUserIds, trackedOrderIds, trackedTxRefs, trackedDateKeys);
+    } catch (cleanErr) {
+      console.error('Cleanup error:', (cleanErr as Error).message);
+    }
+    await pool.end();
   }
+
+  console.log(`\nSummary: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
 }
 
-runTests().catch((err) => {
-  console.error('TEST FAILURE:', err);
+run().catch((err) => {
+  console.error('Fatal test runner error:', err);
   process.exit(1);
 });

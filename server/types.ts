@@ -203,7 +203,7 @@ export interface DailyReportRecord {
   expiredOrdersCount: number;
   pendingManualReviewCount: number;
   anomalies: string[];
-  smsDispatchStatus: 'not_configured' | 'sent' | 'failed';
+  smsDispatchStatus: 'not_configured' | 'sending' | 'sent' | 'failed';
   sentAtIso?: string;
 }
 
