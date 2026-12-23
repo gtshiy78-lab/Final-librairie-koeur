@@ -1,14 +1,20 @@
-import 'dotenv/config';
+import './setupTestDb.ts';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import type { Server } from 'node:http';
 import { eq } from 'drizzle-orm';
 import { createApp } from '../server.ts';
-import { db, pool } from '../src/db/index.ts';
+import { buildPoolConfig, db, pool, verifyDatabaseConnection, verifyRequiredTablesExist } from '../src/db/index.ts';
 import { dailyReports, orders, refundRequests } from '../src/db/schema.ts';
 import { generateAndSendDailyReport } from '../server/dailyReport.ts';
 import { migrateJsonData } from '../server/migrateJsonToPg.ts';
-import { cleanupTestPrefixData, getOrderById } from '../server/store.ts';
+import { runSqlMigrations } from '../server/migrateSql.ts';
+import {
+  cleanupTestPrefixData,
+  getOrderById,
+  parseStrictOtpEncryptionKey,
+  validateOtpEncryptionConfig,
+} from '../server/store.ts';
 
 const runId = `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
 const userA = `test_${runId}_userA`;
@@ -683,6 +689,98 @@ async function run() {
       const second = await migrateJsonData(sampleData);
       assert.equal(second.usersInserted, 0);
       assert.equal(second.ordersInserted, 0);
+    });
+
+    await test('11. PostgreSQL / Neon TLS config enforces certificate verification and rejects no-verify', async () => {
+      const neonCfg = buildPoolConfig({
+        DATABASE_URL: 'postgresql://user:pass@ep-cool-forest.eu-central-1.aws.neon.tech/neondb?sslmode=require',
+      });
+      assert.equal(neonCfg._mode, 'database_url');
+      assert.equal(neonCfg._sslEnabled, true);
+      assert.deepEqual(neonCfg.ssl, { rejectUnauthorized: true });
+
+      assert.throws(() =>
+        buildPoolConfig({
+          DATABASE_URL: 'postgresql://user:pass@ep-cool-forest.eu-central-1.aws.neon.tech/neondb?sslmode=no-verify',
+        })
+      );
+      assert.throws(() =>
+        buildPoolConfig({
+          DATABASE_URL: 'postgresql://user:pass@ep-cool-forest.eu-central-1.aws.neon.tech/neondb?sslmode=disable',
+        })
+      );
+      assert.throws(() =>
+        buildPoolConfig({
+          SQL_HOST: '10.0.0.1',
+          SQL_USER: 'app',
+          SQL_PASSWORD: 'pw',
+          SQL_DB_NAME: 'db',
+          DB_SSL_MODE: 'no-verify',
+        })
+      );
+
+      const cloudSqlCfg = buildPoolConfig({
+        SQL_HOST: '10.10.0.5',
+        SQL_USER: 'app',
+        SQL_PASSWORD: 'pw',
+        SQL_DB_NAME: 'koeur',
+      });
+      assert.equal(cloudSqlCfg._mode, 'discrete_sql');
+      assert.equal(cloudSqlCfg.host, '10.10.0.5');
+      assert.equal(cloudSqlCfg.database, 'koeur');
+      assert.equal(cloudSqlCfg._sslEnabled, false);
+    });
+
+    await test('12. OTP_ENCRYPTION_KEY is mandatory in production and strictly validated as 32 bytes', async () => {
+      const validHex = crypto.randomBytes(32).toString('hex');
+      const validBase64 = crypto.randomBytes(32).toString('base64');
+      const validBase64Url = crypto.randomBytes(32).toString('base64url');
+
+      assert.equal(parseStrictOtpEncryptionKey(validHex).length, 32);
+      assert.equal(parseStrictOtpEncryptionKey(validBase64).length, 32);
+      assert.equal(parseStrictOtpEncryptionKey(validBase64Url).length, 32);
+
+      // Reject passphrases, short keys, invalid encodings
+      assert.throws(() => parseStrictOtpEncryptionKey('mon-mot-de-passe-trop-faible'));
+      assert.throws(() => parseStrictOtpEncryptionKey('abcd'));
+      assert.throws(() => parseStrictOtpEncryptionKey(Buffer.alloc(16, 1).toString('base64')));
+
+      // Production & unset NODE_ENV MUST fail if missing or invalid
+      assert.throws(() => validateOtpEncryptionConfig({ NODE_ENV: 'production' }));
+      assert.throws(() => validateOtpEncryptionConfig({ NODE_ENV: 'production', OTP_ENCRYPTION_KEY: 'invalid' }));
+      assert.throws(() => validateOtpEncryptionConfig({}));
+
+      // Valid key passes in production
+      const prodOk = validateOtpEncryptionConfig({ NODE_ENV: 'production', OTP_ENCRYPTION_KEY: validHex });
+      assert.equal(prodOk.mode, 'configured');
+      assert.equal(prodOk.key.length, 32);
+
+      // Explicit development / test allows ephemeral fallback
+      const devFallback = validateOtpEncryptionConfig({ NODE_ENV: 'development' });
+      assert.equal(devFallback.mode, 'ephemeral_dev');
+      assert.equal(devFallback.key.length, 32);
+    });
+
+    await test('13. Database connectivity and required tables check pass (migration runner respects DDL privileges)', async () => {
+      await verifyDatabaseConnection(pool);
+      await verifyRequiredTablesExist(pool);
+
+      const hasDdlEnv = Boolean(
+        (process.env.MIGRATION_DATABASE_URL || '').trim() ||
+          (process.env.DATABASE_URL || '').trim() ||
+          (process.env.SQL_ADMIN_USER || '').trim()
+      );
+
+      if (hasDdlEnv) {
+        const run1 = await runSqlMigrations(pool);
+        const run2 = await runSqlMigrations(pool);
+        assert.equal(run2.applied.length, 0);
+        assert(run2.skipped.includes('0001_initial_financial_schema.sql'));
+        assert(run1.applied.length + run1.skipped.length >= 1);
+      } else {
+        // Least-privilege runtime role in Cloud SQL should refuse DDL with a clear French message
+        await assert.rejects(() => runSqlMigrations(pool), /Permissions insuffisantes/);
+      }
     });
   } finally {
     globalThis.fetch = origFetch;

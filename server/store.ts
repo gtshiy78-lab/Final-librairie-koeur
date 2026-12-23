@@ -29,19 +29,91 @@ import type {
   SurplusRecord,
 } from './types.ts';
 
-// Ephemeral fallback key keeps preview working cleanly without writing secrets to disk.
-// In production, set OTP_ENCRYPTION_KEY (64 hex chars / 32 bytes) in environment secrets.
-const runtimeFallbackKey = crypto.randomBytes(32);
+// Ephemeral fallback key is ONLY created lazily in explicitly identified development/test environments.
+let devFallbackKey: Buffer | null = null;
+let cachedProductionKey: Buffer | null = null;
+
+function isExplicitDevOrTestEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const nodeEnv = (env.NODE_ENV || '').trim();
+  return nodeEnv === 'development' || nodeEnv === 'test';
+}
+
+/**
+ * Parses and strictly validates a 32-byte (256-bit) encryption key encoded in:
+ * - Hexadecimal (exactly 64 hex characters -> 32 bytes), OR
+ * - Canonical Base64 / Base64url (decoding cleanly to exactly 32 bytes).
+ * Rejects arbitrary passphrases, short keys, or malformed encodings.
+ */
+export function parseStrictOtpEncryptionKey(rawValue: string): Buffer {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    throw new Error('OTP_ENCRYPTION_KEY est vide.');
+  }
+
+  // Case 1: 64-character hexadecimal string (32 bytes)
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    const buf = Buffer.from(trimmed, 'hex');
+    if (buf.length === 32) return buf;
+  }
+
+  // Case 2: Canonical Base64 (44 chars ending with '=') or Base64url (43 chars) representing exactly 32 bytes
+  if (/^[A-Za-z0-9+/]{43}=$/.test(trimmed)) {
+    const buf = Buffer.from(trimmed, 'base64');
+    if (buf.length === 32 && buf.toString('base64') === trimmed) {
+      return buf;
+    }
+  }
+  if (/^[A-Za-z0-9_-]{43}$/.test(trimmed)) {
+    const buf = Buffer.from(trimmed, 'base64url');
+    if (buf.length === 32 && buf.toString('base64url') === trimmed) {
+      return buf;
+    }
+  }
+
+  throw new Error(
+    'OTP_ENCRYPTION_KEY invalide : fournissez exactement 32 octets encodés en hexadécimal (64 caractères) ou en base64 (ex. openssl rand -hex 32).'
+  );
+}
+
+/**
+ * Validates OTP encryption key configuration at startup.
+ * - Outside explicit NODE_ENV="development" or NODE_ENV="test", OTP_ENCRYPTION_KEY is MANDATORY and must be a valid 32-byte key.
+ * - Refuses to generate a temporary key in production or unspecified environments.
+ */
+export function validateOtpEncryptionConfig(env: NodeJS.ProcessEnv = process.env): {
+  mode: 'configured' | 'ephemeral_dev';
+  key: Buffer;
+} {
+  const rawKey = (env.OTP_ENCRYPTION_KEY || '').trim();
+  if (rawKey) {
+    const parsed = parseStrictOtpEncryptionKey(rawKey);
+    return { mode: 'configured', key: parsed };
+  }
+
+  if (!isExplicitDevOrTestEnv(env)) {
+    throw new Error(
+      `OTP_ENCRYPTION_KEY est obligatoire hors environnement développement/test (NODE_ENV="${env.NODE_ENV || 'non défini'}"). Générez une clé de 32 octets avec "openssl rand -hex 32".`
+    );
+  }
+
+  if (!devFallbackKey) {
+    devFallbackKey = crypto.randomBytes(32);
+  }
+  return { mode: 'ephemeral_dev', key: devFallbackKey };
+}
 
 function getOtpEncryptionKey(): Buffer {
-  const envKey = (process.env.OTP_ENCRYPTION_KEY || '').trim();
-  if (envKey) {
-    if (/^[0-9a-fA-F]{64}$/.test(envKey)) {
-      return Buffer.from(envKey, 'hex');
-    }
-    return crypto.createHash('sha256').update(envKey).digest();
+  const rawKey = (process.env.OTP_ENCRYPTION_KEY || '').trim();
+  if (rawKey) {
+    const parsed = parseStrictOtpEncryptionKey(rawKey);
+    cachedProductionKey = parsed;
+    return parsed;
   }
-  return runtimeFallbackKey;
+  if (cachedProductionKey && !isExplicitDevOrTestEnv()) {
+    cachedProductionKey = null;
+  }
+  const resolved = validateOtpEncryptionConfig(process.env);
+  return resolved.key;
 }
 
 export function hashOtpCode(code: string): { salt: string; hash: string } {

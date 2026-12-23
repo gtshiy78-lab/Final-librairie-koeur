@@ -46,9 +46,11 @@ import {
   sweepExpiredOrders,
   updateOrderGatewayStatus,
   updateOrderSmsStatus,
+  validateOtpEncryptionConfig,
   verifyOtpAtomic,
 } from './server/store.ts';
 import type { ServerOrder } from './server/types.ts';
+import { verifyDatabaseConnection, verifyRequiredTablesExist } from './src/db/index.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 
 dotenv.config();
@@ -1185,6 +1187,20 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
 }
 
 async function startServer() {
+  // 1. Refuse startup outside explicit development/test if OTP_ENCRYPTION_KEY is absent or invalid
+  const otpConfig = validateOtpEncryptionConfig(process.env);
+  if (otpConfig.mode === 'ephemeral_dev') {
+    console.warn(
+      '[security] NODE_ENV=' +
+        (process.env.NODE_ENV || 'development') +
+        ' : clé OTP temporaire en mémoire (OTP_ENCRYPTION_KEY non définie). Obligatoire en production.'
+    );
+  }
+
+  // 2. Explicitly verify PostgreSQL connectivity and required schema tables before accepting requests
+  await verifyDatabaseConnection();
+  await verifyRequiredTablesExist();
+
   const app = createApp();
   startDailyReportScheduler();
 
