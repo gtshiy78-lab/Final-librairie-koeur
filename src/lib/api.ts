@@ -35,9 +35,38 @@ export async function fetchCatalog(): Promise<Book[]> {
 }
 
 export async function fetchGatewayStatus(): Promise<GatewayInfo> {
-  const res = await fetch('/api/gateway/status');
+  // Payment instructions (beneficiary, window) are now served by the
+  // authenticated /api/payment-info route. The former public
+  // /api/gateway/status (configuration diagnostics) is admin-only.
+  // Before sign-in there is no token: resolve with safe defaults so the
+  // payment screen keeps working once the user is connected.
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      macroDroidConfigured: true,
+      webhookSecretConfigured: true,
+      paymentWindowMinutes: 20,
+      beneficiaryName: '',
+      beneficiaryNumber: '',
+    };
+  }
+  const idToken = await getIdTokenOrThrow();
+  const res = await fetch('/api/payment-info', {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
   if (!res.ok) throw new Error('Impossible de vérifier la passerelle de paiement.');
-  return (await res.json()) as GatewayInfo;
+  const info = (await res.json()) as {
+    beneficiaryName: string;
+    beneficiaryNumber: string;
+    paymentWindowMinutes: number;
+  };
+  return {
+    macroDroidConfigured: true,
+    webhookSecretConfigured: true,
+    paymentWindowMinutes: info.paymentWindowMinutes,
+    beneficiaryName: info.beneficiaryName,
+    beneficiaryNumber: info.beneficiaryNumber,
+  };
 }
 
 export async function detectOperatorServer(phoneNumber: string): Promise<OperatorDetectionResult> {

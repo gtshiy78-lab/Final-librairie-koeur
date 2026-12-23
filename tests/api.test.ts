@@ -7,6 +7,12 @@ import { createApp } from '../server.ts';
 import { buildPoolConfig, db, pool, verifyDatabaseConnection, verifyRequiredTablesExist } from '../src/db/index.ts';
 import { dailyReports, orders, refundRequests } from '../src/db/schema.ts';
 import { generateAndSendDailyReport } from '../server/dailyReport.ts';
+import {
+  ensureDailyReportCaughtUp,
+  isDailyReportDue,
+  previousLubumbashiDateKey,
+} from '../server/dailyReport.ts';
+import { consumeRateLimit } from '../server/rateLimit.ts';
 import { migrateJsonData } from '../server/migrateJsonToPg.ts';
 import { runSqlMigrations } from '../server/migrateSql.ts';
 import {
@@ -23,11 +29,12 @@ const migUser = `test_${runId}_migUser`;
 const migOrderId = `LK-MIG-${runId.toUpperCase()}`;
 const testDateKey = '2099-12-31';
 const testDateKeyRetry = '2099-12-30';
+const testDateKeyCatchUp = '2099-12-29';
 
 const trackedUserIds = [userA, userB, migUser];
 const trackedOrderIds: string[] = [migOrderId];
 const trackedTxRefs: string[] = [];
-const trackedDateKeys = [testDateKey, testDateKeyRetry];
+const trackedDateKeys = [testDateKey, testDateKeyRetry, testDateKeyCatchUp];
 
 let passed = 0;
 let failed = 0;
@@ -781,6 +788,132 @@ async function run() {
         // Least-privilege runtime role in Cloud SQL should refuse DDL with a clear French message
         await assert.rejects(() => runSqlMigrations(pool), /Permissions insuffisantes/);
       }
+    });
+
+    await test('14. Daily report catch-up after suspension: due policy, send at wake-up, no duplicate on re-run', async () => {
+      // --- Pure due-policy (no DB) ---
+      assert.equal(previousLubumbashiDateKey('2026-01-01'), '2025-12-31');
+      assert.equal(previousLubumbashiDateKey('2026-03-01'), '2026-02-28');
+      const parts = (dateKey: string, hour: number, minute = 0) => ({ dateKey, hour, minute });
+      // Today: due from 18:00 onwards, all evening (not only 18:00 sharp)
+      assert.equal(isDailyReportDue('2026-06-15', parts('2026-06-15', 17, 59)), false);
+      assert.equal(isDailyReportDue('2026-06-15', parts('2026-06-15', 18, 0)), true);
+      assert.equal(isDailyReportDue('2026-06-15', parts('2026-06-15', 23, 45)), true);
+      // Yesterday: catch-up window until 06:00 next day only
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 2, 0)), true);
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 5, 59)), true);
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 6, 0)), false);
+      assert.equal(isDailyReportDue('2026-06-14', parts('2026-06-15', 18, 0)), false);
+      // Older dates are never auto-dispatched
+      assert.equal(isDailyReportDue('2026-06-10', parts('2026-06-15', 2, 0)), false);
+
+      // --- End-to-end: instance wakes at 02:00 Lubumbashi, yesterday's report
+      // was missed at 18:00 because the process was suspended (Render Free).
+      // 2099-12-30T00:00:00Z = 02:00 on 2099-12-30 in Africa/Lubumbashi (UTC+2, no DST),
+      // so yesterday (2099-12-29, testDateKeyCatchUp) is inside the catch-up window.
+      macroDroidDailyReportCalls = 0;
+      failDailyReportWebhook = false;
+      const wake = new Date('2099-12-30T00:00:00.000Z');
+      const first = await ensureDailyReportCaughtUp(wake);
+      assert(first.checked.includes(testDateKeyCatchUp), 'catch-up must check yesterday first');
+      assert(first.dispatched.includes(testDateKeyCatchUp), 'missed report must be sent at wake-up');
+      assert.equal(macroDroidDailyReportCalls, 1, 'exactly one MacroDroid dispatch at wake-up');
+
+      // Re-running the catch-up (next tick / health ping) must not duplicate
+      const second = await ensureDailyReportCaughtUp(wake);
+      assert.equal(macroDroidDailyReportCalls, 1, 'no duplicate dispatch on repeated catch-up');
+      assert(!second.dispatched.includes(testDateKeyCatchUp));
+
+      const [row] = await db
+        .select()
+        .from(dailyReports)
+        .where(eq(dailyReports.dateKey, testDateKeyCatchUp))
+        .limit(1);
+      assert.equal(row.smsDispatchStatus, 'sent');
+      assert.equal(row.dispatchAttempts, 1);
+    });
+
+    await test('15. Public /healthz is minimal and leaks no sensitive data', async () => {
+      const res = await origFetch(`${baseUrl}/healthz`);
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as Record<string, unknown>;
+      assert.equal(body.status, 'ok');
+      assert.equal(typeof body.time, 'string');
+      const serialized = JSON.stringify(body).toLowerCase();
+      for (const forbidden of [
+        'beneficiary',
+        'macrodroidconfigured',
+        'webhook',
+        'secret',
+        'admin',
+        '0962159170',
+      ]) {
+        assert(!serialized.includes(forbidden), `/healthz must not expose "${forbidden}"`);
+      }
+    });
+
+    await test('16. Internal gateway status requires admin; payment info requires auth', async () => {
+      // Anonymous visitor: no beneficiary, no configuration, no catch-up trigger leak
+      const anon = await origFetch(`${baseUrl}/api/gateway/status`);
+      assert.equal(anon.status, 403);
+      const anonBody = JSON.stringify(await anon.json()).toLowerCase();
+      assert(!anonBody.includes('0962159170'), 'beneficiary number must not be public');
+      assert(!anonBody.includes('beneficiarynumber'));
+
+      // Authenticated non-admin user: still forbidden on internal diagnostics
+      const userRes = await origFetch(`${baseUrl}/api/gateway/status`, {
+        headers: { Authorization: 'Bearer token-user-a-valid' },
+      });
+      assert.equal(userRes.status, 403);
+
+      // Payment info: anonymous -> 401, authenticated user -> beneficiary details
+      const payAnon = await origFetch(`${baseUrl}/api/payment-info`);
+      assert.equal(payAnon.status, 401);
+      const payUser = await origFetch(`${baseUrl}/api/payment-info`, {
+        headers: { Authorization: 'Bearer token-user-a-valid' },
+      });
+      assert.equal(payUser.status, 200);
+      const payBody = (await payUser.json()) as { beneficiaryNumber?: string };
+      assert.equal(payBody.beneficiaryNumber, '0962159170');
+    });
+
+    await test('17. PostgreSQL rate limiter allows normal calls then returns 429 beyond the limit', async () => {
+      const bucket = `test17-${runId}`;
+      const windowMs = 60_000;
+      const now = Date.now();
+
+      // Normal calls pass
+      const first = await consumeRateLimit(bucket, `caller-${runId}`, 3, windowMs, now);
+      assert.equal(first.allowed, true);
+      assert.equal(first.count, 1);
+      const second = await consumeRateLimit(bucket, `caller-${runId}`, 3, windowMs, now);
+      assert.equal(second.allowed, true);
+      assert.equal(second.count, 2);
+      const third = await consumeRateLimit(bucket, `caller-${runId}`, 3, windowMs, now);
+      assert.equal(third.allowed, true);
+      // Beyond the limit: not allowed (the HTTP layer maps this to 429 + Retry-After)
+      const fourth = await consumeRateLimit(bucket, `caller-${runId}`, 3, windowMs, now);
+      assert.equal(fourth.allowed, false);
+      assert.equal(fourth.count, 4);
+      assert(fourth.retryAfterMs > 0 && fourth.retryAfterMs <= windowMs);
+
+      // A different caller has its own bucket (hashed keys, no cross-talk)
+      const other = await consumeRateLimit(bucket, `other-${runId}`, 3, windowMs, now);
+      assert.equal(other.allowed, true);
+      assert.equal(other.count, 1);
+
+      // End-to-end on a public route: repeated calls eventually yield HTTP 429
+      let saw429 = false;
+      for (let i = 0; i < 130 && !saw429; i++) {
+        const res = await origFetch(`${baseUrl}/healthz`);
+        if (res.status === 429) {
+          saw429 = true;
+          assert(res.headers.get('retry-after'), '429 responses must carry Retry-After');
+        } else {
+          await res.text();
+        }
+      }
+      assert(saw429, 'flooding /healthz beyond 120/min must eventually return 429');
     });
   } finally {
     globalThis.fetch = origFetch;

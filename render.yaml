@@ -1,0 +1,33 @@
+# Librairie Kœur — Render blueprint (service Node.js permanent + Neon PostgreSQL)
+# IMPORTANT: Cloudflare Pages alone cannot run this permanent Express server.
+# This blueprint deploys ONE Node web service; the database stays on Neon.
+# Secrets are declared with `sync: false`: set their values in the Render
+# dashboard (Environment), never in Git. See docs/MIGRATION.md §5.
+services:
+  - type: web
+    name: librairie-koeur
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATABASE_URL
+        sync: false
+      - key: OTP_ENCRYPTION_KEY
+        sync: false
+      - key: MACRODROID_WEBHOOK_URL
+        sync: false
+      - key: MACRODROID_SECRET
+        sync: false
+      - key: ADMIN_API_SECRET
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: ADMIN_SMS_NUMBERS
+        sync: false

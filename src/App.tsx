@@ -21,12 +21,7 @@ import {
   fetchMyOverview,
   retryOrderNotification,
 } from './lib/api';
-import { auth, googleProvider, testConnection } from './lib/firebase';
-import {
-  createOrderInFirestore,
-  ensureUserProfile,
-  markOrderStatus,
-} from './lib/firestoreService';
+import { auth, googleProvider } from './lib/firebase';
 import {
   loadActiveLock,
   loadCartIds,
@@ -176,9 +171,8 @@ function LibrairieKoeurApp() {
     });
   }, []);
 
-  // Boot: test Firestore connection, load canonical catalog & gateway status
+  // Boot: load canonical catalog & gateway status from the server API
   useEffect(() => {
-    void testConnection();
     fetchCatalog()
       .then((list) => {
         if (list.length > 0) setBooks(list);
@@ -225,8 +219,18 @@ function LibrairieKoeurApp() {
       }
 
       try {
-        const profile = await ensureUserProfile(user);
-        setUserProfile(profile);
+        // Profile is derived locally from Firebase Auth identity only;
+        // authoritative business data (credit balance, orders, entitlements)
+        // comes exclusively from PostgreSQL via /api/me/overview.
+        const displayName = (user.displayName || '').trim();
+        setUserProfile({
+          uid: user.uid,
+          displayName: displayName || undefined,
+          firstName: displayName ? displayName.split(/\s+/)[0]?.slice(0, 80) : undefined,
+          email: user.email || '',
+          photoURL: user.photoURL || undefined,
+          creditBalanceFc: 0,
+        });
         await hydrateFromServer();
         setScreen((curr) => (curr === 'welcome' ? 'catalog' : curr));
       } catch (err) {
@@ -346,21 +350,9 @@ function LibrairieKoeurApp() {
     pendingAttemptRef.current = null;
     const serverOrder = result.order;
 
-    // 2. Best-effort non-authoritative mirror to Firestore (never blocks order truth)
-    if (serverOrder.status === 'pending_payment' && !result.idempotentReplay) {
-      void createOrderInFirestore({
-        userId: firebaseUser.uid,
-        orderId: serverOrder.orderId,
-        phoneNumber: serverOrder.phoneNumber,
-        operator: serverOrder.operator,
-        bookIds: serverOrder.bookIds,
-        totalAmountFc: serverOrder.totalAmountFc,
-        gatewayStatus: serverOrder.gatewayStatus,
-        expiresAtMs: serverOrder.expiresAtMs,
-      }).catch(() => {
-        // Non-blocking mirror failure
-      });
-    }
+    // PostgreSQL (via the server API above) is the single source of truth.
+    // No client-side mirror is written anywhere: order status, credits and
+    // entitlements are always re-read authoritatively from the server.
 
     saveSelectionBackup(serverOrder.bookIds);
     setSavedSelectionIds(serverOrder.bookIds);
@@ -414,11 +406,6 @@ function LibrairieKoeurApp() {
   const handleCancelOrder = async (orderId: string) => {
     await cancelOrderServer(orderId);
     pendingAttemptRef.current = null;
-    if (firebaseUser) {
-      void markOrderStatus(firebaseUser.uid, orderId, 'cancelled').catch(() => {
-        // Non-blocking mirror failure
-      });
-    }
     setActiveLock(null);
     await hydrateFromServer();
     showToast('Commande annulée. Tout crédit réservé a été restauré.');
@@ -432,9 +419,6 @@ function LibrairieKoeurApp() {
       setSavedSelectionIds(prev.bookIds);
       setSelectedBookIds([]);
       if (firebaseUser) {
-        void markOrderStatus(firebaseUser.uid, prev.orderId, 'expired').catch(() => {
-          // Non-blocking mirror failure
-        });
         void hydrateFromServer().catch(() => {
           // Keep UI expired state even if network dropped
         });

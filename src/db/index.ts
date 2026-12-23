@@ -9,6 +9,7 @@ declare global {
 
 export const REQUIRED_TABLES = [
   'users',
+  'books',
   'orders',
   'mobile_money_transactions',
   'entitlements',

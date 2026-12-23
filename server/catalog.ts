@@ -1,3 +1,6 @@
+import { eq } from 'drizzle-orm';
+import { db } from '../src/db/index.ts';
+import { books as booksTable } from '../src/db/schema.ts';
 import type { CanonicalBook } from './types';
 
 export const BENEFICIARY_NAME = 'Genny Mampasu';
@@ -5,6 +8,9 @@ export const BENEFICIARY_NUMBER = '0962159170';
 export const BENEFICIARY_NETWORK = 'Airtel Money';
 export const PAYMENT_WINDOW_MINUTES = 20;
 
+// Bundled fallback catalog. PostgreSQL (`books` table) is the runtime source
+// of truth once seeded; this constant is only used (a) to seed the table
+// idempotently and (b) as a safety net if the table cannot be read.
 export const CANONICAL_BOOKS: CanonicalBook[] = [
   {
     id: 'comment-prier-dhm',
@@ -43,4 +49,122 @@ export const PUBLIC_BOOKS = CANONICAL_BOOKS.map(({ privateFileName: _hidden, ...
 
 export function findCanonicalBook(bookId: string): CanonicalBook | undefined {
   return CANONICAL_BOOKS.find((b) => b.id === bookId);
+}
+
+type BookRow = typeof booksTable.$inferSelect;
+
+function mapBookRow(row: BookRow): CanonicalBook {
+  return {
+    id: row.id,
+    title: row.title,
+    originalTitle: row.originalTitle,
+    author: row.author,
+    publisher: row.publisher,
+    firstPublishedYear: row.firstPublishedYear,
+    printingInfo: row.printingInfo,
+    translator: row.translator,
+    isbn: row.isbn,
+    pageCount: row.pageCount,
+    priceFc: row.priceFc,
+    category: row.category,
+    coverUrl: row.coverUrl,
+    bibleVersionNote: row.bibleVersionNote,
+    description: row.description,
+    chapters: row.chaptersJson ?? [],
+    privateFileName: row.privateFileName,
+  };
+}
+
+function toPublicBook(book: CanonicalBook) {
+  const { privateFileName: _hidden, ...publicFields } = book;
+  return publicFields;
+}
+
+/**
+ * Idempotently seeds the `books` table from the bundled catalog.
+ * Existing rows are NEVER overwritten (ON CONFLICT DO NOTHING), so price or
+ * catalog edits made directly in PostgreSQL survive restarts.
+ */
+export async function seedBooksCatalogIfEmpty(): Promise<number> {
+  const existing = await db.select({ id: booksTable.id }).from(booksTable).limit(1);
+  if (existing.length > 0) return 0;
+
+  let inserted = 0;
+  for (const book of CANONICAL_BOOKS) {
+    const rows = await db
+      .insert(booksTable)
+      .values({
+        id: book.id,
+        title: book.title,
+        originalTitle: book.originalTitle,
+        author: book.author,
+        publisher: book.publisher,
+        firstPublishedYear: book.firstPublishedYear,
+        printingInfo: book.printingInfo,
+        translator: book.translator,
+        isbn: book.isbn,
+        pageCount: book.pageCount,
+        priceFc: book.priceFc,
+        category: book.category,
+        coverUrl: book.coverUrl,
+        bibleVersionNote: book.bibleVersionNote,
+        description: book.description,
+        chaptersJson: book.chapters,
+        privateFileName: book.privateFileName,
+        isActive: true,
+      })
+      .onConflictDoNothing({ target: booksTable.id })
+      .returning({ id: booksTable.id });
+    inserted += rows.length;
+  }
+  return inserted;
+}
+
+/**
+ * Returns the active public catalog from PostgreSQL.
+ * Falls back to the bundled catalog only if the table is empty/unreadable,
+ * so the storefront never breaks because of a transient DB issue.
+ * `privateFileName` is never included.
+ */
+export async function listPublicBooksFromDb() {
+  try {
+    const rows = await db
+      .select()
+      .from(booksTable)
+      .where(eq(booksTable.isActive, true));
+    if (rows.length === 0) return PUBLIC_BOOKS;
+    return rows.map((row) => toPublicBook(mapBookRow(row)));
+  } catch (err) {
+    console.error(
+      '[catalog] Lecture de la table books impossible, repli sur le catalogue intégré :',
+      err instanceof Error ? err.message : err
+    );
+    return PUBLIC_BOOKS;
+  }
+}
+
+/**
+ * Resolves a canonical book by id from PostgreSQL (active rows only),
+ * falling back to the bundled catalog. Used for order pricing and PDF
+ * streaming so that the authoritative price/file always come from the DB
+ * when available.
+ */
+export async function findBookByIdFromDb(bookId: string): Promise<CanonicalBook | undefined> {
+  try {
+    const rows = await db
+      .select()
+      .from(booksTable)
+      .where(eq(booksTable.id, bookId))
+      .limit(1);
+    const row = rows[0];
+    if (row) {
+      return row.isActive ? mapBookRow(row) : undefined;
+    }
+  } catch (err) {
+    console.error(
+      '[catalog] Lecture du livre en base impossible, repli sur le catalogue intégré :',
+      err instanceof Error ? err.message : err
+    );
+  }
+  return findCanonicalBook(bookId);
 }

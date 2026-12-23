@@ -9,16 +9,20 @@ import {
   BENEFICIARY_NAME,
   BENEFICIARY_NUMBER,
   PAYMENT_WINDOW_MINUTES,
-  PUBLIC_BOOKS,
-  findCanonicalBook,
+  findBookByIdFromDb,
+  listPublicBooksFromDb,
+  seedBooksCatalogIfEmpty,
 } from './server/catalog.ts';
 import {
   buildDailyReport,
   formatDailyReportSms,
   generateAndSendDailyReport,
   getLubumbashiDateParts,
+  runDailyReportCatchUp,
   startDailyReportScheduler,
+  stopDailyReportScheduler,
 } from './server/dailyReport.ts';
+import { clientIpKey, rateLimit } from './server/rateLimit.ts';
 import {
   constantTimeEqual,
   dispatchMacroDroidEvent,
@@ -50,7 +54,7 @@ import {
   verifyOtpAtomic,
 } from './server/store.ts';
 import type { ServerOrder } from './server/types.ts';
-import { verifyDatabaseConnection, verifyRequiredTablesExist } from './src/db/index.ts';
+import { pool, verifyDatabaseConnection, verifyRequiredTablesExist } from './src/db/index.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 
 dotenv.config();
@@ -58,7 +62,19 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PRIVATE_BOOKS_DIR = path.resolve(__dirname, 'private', 'books');
+// When running from source (tsx), __dirname is the project root.
+// When running the compiled bundle (dist-server/server.mjs), __dirname is
+// dist-server/, so resolve the project root one level up when needed.
+function detectProjectRoot(): string {
+  const markers = ['package.json', path.join('private', 'books')];
+  const isRoot = (dir: string) => markers.every((m) => fs.existsSync(path.join(dir, m)));
+  if (isRoot(__dirname)) return __dirname;
+  const parent = path.resolve(__dirname, '..');
+  return isRoot(parent) ? parent : __dirname;
+}
+
+const PROJECT_ROOT = detectProjectRoot();
+const PRIVATE_BOOKS_DIR = path.resolve(PROJECT_ROOT, 'private', 'books');
 const PORT = Number(process.env.PORT || 3000);
 const MAX_OTP_ATTEMPTS = 5;
 const OTP_LOCKOUT_MS = 15 * 60 * 1000;
@@ -572,29 +588,108 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   }
 
   // 1. Public canonical catalog (never exposes private file paths)
-  app.get('/api/catalog', (_req: Request, res: Response) => {
-    res.json({ books: PUBLIC_BOOKS });
-  });
+  app.get(
+    '/api/catalog',
+    rateLimit({
+      name: 'catalog',
+      max: 600,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    asyncHandler(async (_req: Request, res: Response) => {
+      const books = await listPublicBooksFromDb();
+      res.json({ books });
+    })
+  );
 
   // 2. Gateway status (never exposes secrets or DB credentials)
-  app.get('/api/gateway/status', (_req: Request, res: Response) => {
-    const cfg = getMacroDroidConfig();
-    const lub = getLubumbashiDateParts();
-    res.json({
-      macroDroidConfigured: cfg.webhookConfigured,
-      macroDroidUrlInvalid: cfg.webhookInvalid,
-      webhookSecretConfigured: cfg.secretConfigured,
-      adminNumbersConfigured: cfg.adminSmsNumbers.length > 0,
-      dailyReportHourLubumbashi: '18:00',
-      currentDateLubumbashi: lub.dateKey,
-      paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
-      beneficiaryName: BENEFICIARY_NAME,
-      beneficiaryNumber: BENEFICIARY_NUMBER,
-    });
-  });
+  // 2a. Public minimal health check for external monitors (UptimeRobot,
+  // Render health checks...). Reveals NOTHING commercial or internal: no
+  // beneficiary, no configuration state, no secret. The request itself
+  // wakes a suspended instance (Render Free), and the daily-report
+  // catch-up still runs in the background — but a public ping can never
+  // force a duplicate send (SQL lease) nor read internal state.
+  app.get(
+    '/healthz',
+    rateLimit({
+      name: 'healthz',
+      max: 120,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    (_req: Request, res: Response) => {
+      void runDailyReportCatchUp();
+      res.json({ status: 'ok', time: new Date().toISOString() });
+    }
+  );
+
+  // 2b. Internal gateway diagnostics — administrators only. Previously
+  // public, this exposed the beneficiary name/number and the MacroDroid
+  // configuration state to any visitor; it now requires the same admin
+  // authorization as the other admin routes.
+  app.get(
+    '/api/gateway/status',
+    rateLimit({
+      name: 'gateway-status-admin',
+      max: 60,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    asyncHandler(async (req: Request, res: Response) => {
+      let user: AuthenticatedUser | null = null;
+      const token = extractBearerToken(req);
+      if (token) user = await verifyIdToken(token);
+      if (!isAuthorizedAdmin(req, user)) {
+        res.status(403).json({ error: 'Accès administrateur requis.' });
+        return;
+      }
+      const cfg = getMacroDroidConfig();
+      const lub = getLubumbashiDateParts();
+      res.json({
+        macroDroidConfigured: cfg.webhookConfigured,
+        macroDroidUrlInvalid: cfg.webhookInvalid,
+        webhookSecretConfigured: cfg.secretConfigured,
+        adminNumbersConfigured: cfg.adminSmsNumbers.length > 0,
+        dailyReportHourLubumbashi: '18:00',
+        currentDateLubumbashi: lub.dateKey,
+        paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
+      });
+    })
+  );
+
+  // 2c. Payment instructions for signed-in users only (beneficiary name
+  // and Mobile Money number). The payment screen needs these values, but
+  // they must not be served to anonymous visitors. The same values are
+  // also embedded in each authenticated user's own orders.
+  app.get(
+    '/api/payment-info',
+    rateLimit({
+      name: 'payment-info',
+      max: 120,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    asyncHandler(async (req: Request, res: Response) => {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      res.json({
+        beneficiaryName: BENEFICIARY_NAME,
+        beneficiaryNumber: BENEFICIARY_NUMBER,
+        paymentWindowMinutes: PAYMENT_WINDOW_MINUTES,
+      });
+    })
+  );
 
   // 3. Operator detection with shared-prefix ambiguity & portability awareness
-  app.post('/api/operators/detect', (req: Request, res: Response) => {
+  app.post(
+    '/api/operators/detect',
+    rateLimit({
+      name: 'operator-detect',
+      max: 120,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
+    (req: Request, res: Response) => {
     const rawPhone = String(req.body?.phoneNumber || '');
     const normalized = normalizeRdcPhone(rawPhone);
     if (!normalized) {
@@ -602,11 +697,18 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
       return;
     }
     res.json({ phoneNumber: normalized, ...detectRdcOperator(normalized) });
-  });
+    }
+  );
 
   // 4. Authoritative authenticated user overview (PostgreSQL-backed)
   app.get(
     '/api/me/overview',
+    rateLimit({
+      name: 'me-overview',
+      max: 300,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -657,9 +759,11 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     }
 
     const uniqueBookIds = Array.from(new Set(bookIds.filter((id): id is string => isValidSafeId(id))));
-    const selectedBooks = uniqueBookIds
-      .map((id) => findCanonicalBook(id))
-      .filter((b): b is NonNullable<typeof b> => Boolean(b));
+    // Authoritative price/title resolution from PostgreSQL (bundled fallback).
+    const resolvedBooks = await Promise.all(uniqueBookIds.map((id) => findBookByIdFromDb(id)));
+    const selectedBooks = resolvedBooks.filter(
+      (b): b is NonNullable<typeof b> => Boolean(b)
+    );
 
     if (selectedBooks.length === 0 || selectedBooks.length !== uniqueBookIds.length) {
       res.status(400).json({ error: 'Un ou plusieurs livres sélectionnés sont invalides.' });
@@ -738,15 +842,31 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
     });
   });
 
-  app.post('/api/orders', handleCreateOrder);
-  app.post('/api/macrodroid/order-created', handleCreateOrder);
+  const orderCreationLimiter = rateLimit({
+    name: 'order-create',
+    max: 30,
+    windowMs: 10 * 60_000,
+    keyOf: (req) => `ip:${clientIpKey(req)}`,
+  });
+  app.post('/api/orders', orderCreationLimiter, handleCreateOrder);
+  app.post('/api/macrodroid/order-created', orderCreationLimiter, handleCreateOrder);
 
   // 6. Retry MacroDroid order notification safely (no duplicate order created)
   app.post(
     '/api/orders/:orderId/retry-notification',
+    rateLimit({
+      name: 'order-retry-notification',
+      max: 20,
+      windowMs: 10 * 60_000,
+      keyOf: (req) => {
+        const uid = (req as Request & { __uid?: string }).__uid;
+        return uid ? `uid:${uid}` : `ip:${clientIpKey(req)}`;
+      },
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const user = await requireAuth(req, res);
       if (!user) return;
+      (req as Request & { __uid?: string }).__uid = user.uid;
       const orderId = req.params.orderId;
       if (!isValidSafeId(orderId)) {
         res.status(400).json({ error: 'Identifiant de commande invalide.' });
@@ -800,6 +920,12 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   // 8. HARDENED MacroDroid inbound SMS payment confirmation handler (PostgreSQL atomic + manual review + hashed OTP)
   app.post(
     '/api/macrodroid/payment-confirmed',
+    rateLimit({
+      name: 'macrodroid-webhook',
+      max: 300,
+      windowMs: 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const configuredSecret = (process.env.MACRODROID_SECRET || '').trim();
       if (!configuredSecret) {
@@ -942,6 +1068,12 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
   // 9. FULL 6-digit OTP verification endpoint (PostgreSQL FOR UPDATE + scrypt + timingSafeEqual + lockout + single-use)
   app.post(
     '/api/orders/:orderId/verify-code',
+    rateLimit({
+      name: 'otp-verify',
+      max: 30,
+      windowMs: 10 * 60_000,
+      keyOf: (req) => `ip:${clientIpKey(req)}`,
+    }),
     asyncHandler(async (req: Request, res: Response) => {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -1010,7 +1142,7 @@ export function createApp(options?: { verifyIdToken?: TokenVerifier }) {
         return;
       }
 
-      const book = findCanonicalBook(bookId);
+      const book = await findBookByIdFromDb(bookId);
       if (!book) {
         res.status(404).json({ error: 'Livre introuvable.' });
         return;
@@ -1201,11 +1333,18 @@ async function startServer() {
   await verifyDatabaseConnection();
   await verifyRequiredTablesExist();
 
+  // 2b. Seed the books catalog from the bundled constants if the table is empty
+  // (idempotent, never overwrites existing PostgreSQL rows).
+  const seededBooks = await seedBooksCatalogIfEmpty();
+  if (seededBooks > 0) {
+    console.log(`[catalog] ${seededBooks} livre(s) semé(s) dans la table books depuis le catalogue intégré.`);
+  }
+
   const app = createApp();
   startDailyReportScheduler();
 
   if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(PROJECT_ROOT, 'dist');
     app.use(express.static(distDir));
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
@@ -1222,9 +1361,30 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Librairie Kœur server listening on http://localhost:${PORT}`);
   });
+
+  // Graceful shutdown: stop accepting requests, then close the PostgreSQL pool
+  // so no connection leaks on redeploy/restart (Neon pooler friendly).
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] Signal ${signal} reçu, arrêt propre en cours...`);
+    stopDailyReportScheduler();
+    server.close(async () => {
+      try {
+        await pool.end();
+      } catch (err) {
+        console.error('[shutdown] Erreur lors de la fermeture du pool PostgreSQL :', err);
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
