@@ -11,7 +11,7 @@ services:
     region: frankfurt
     buildCommand: npm install && npm run build
     startCommand: npm start
-    healthCheckPath: /api/gateway/status
+    healthCheckPath: /healthz
     envVars:
       - key: NODE_ENV
         value: production
